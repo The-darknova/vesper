@@ -166,7 +166,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   private getGhBin(): string {
-    return this.explicitGhBin ?? (process.env.REPO_CONDUCTOR_GH_BIN || "gh");
+    return this.explicitGhBin ?? (process.env.VESPER_GH_BIN || "gh");
   }
 
   private async execGh(args: string[]): Promise<string> {

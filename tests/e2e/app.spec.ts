@@ -17,7 +17,7 @@ const EXPECTED_BOT_NAMES = [
 ];
 
 test.describe
-  .serial("Repo Conductor End-to-End Browser Verification", () => {
+  .serial("Vesper End-to-End Browser Verification", () => {
     let errorCollector: PageErrorCollector | undefined;
     let fixtures: SeededE2eFixtures;
 

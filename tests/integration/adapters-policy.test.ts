@@ -86,10 +86,10 @@ function makeTask(overrides: Partial<KanbanTask> = {}): KanbanTask {
 }
 
 afterEach(async () => {
-  delete process.env.REPO_CONDUCTOR_GH_BIN;
+  delete process.env.VESPER_GH_BIN;
   delete process.env.FAKE_GH_STATE_FILE;
   delete process.env.FAKE_GH_FAIL_CMD;
-  delete process.env.REPO_CONDUCTOR_AGENT_BIN;
+  delete process.env.VESPER_AGENT_BIN;
   delete process.env.FAKE_AGENT_MODE;
   delete process.env.FAKE_AGENT_SLEEP_MS;
 
@@ -261,7 +261,7 @@ describe("NodeGhAdapter against stateful fake-gh.mjs", () => {
     };
     await fs.writeFile(stateFile, JSON.stringify(initialState, null, 2), "utf8");
 
-    process.env.REPO_CONDUCTOR_GH_BIN = FAKE_GH_PATH;
+    process.env.VESPER_GH_BIN = FAKE_GH_PATH;
     process.env.FAKE_GH_STATE_FILE = stateFile;
 
     const gh = new NodeGhAdapter();
@@ -319,7 +319,7 @@ describe("NodeGhAdapter against stateful fake-gh.mjs", () => {
 describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
   it("builds provider args, extracts JSON/fenced/embedded/text outputs, and reports errors/timeouts", async () => {
     const runner = new NodeAgentCliRunner({ defaultTimeoutMs: 5_000 });
-    process.env.REPO_CONDUCTOR_AGENT_BIN = FAKE_AGENT_PATH;
+    process.env.VESPER_AGENT_BIN = FAKE_AGENT_PATH;
     process.env.FAKE_AGENT_MODE = "json";
 
     const claudeRes = await runner.run({
@@ -402,7 +402,7 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
     expect(timeoutRes.errorMessage).toContain("timed out");
 
     // Custom provider without override env
-    delete process.env.REPO_CONDUCTOR_AGENT_BIN;
+    delete process.env.VESPER_AGENT_BIN;
     process.env.FAKE_AGENT_MODE = "json";
     const customRes = await runner.run({
       provider: "custom",
@@ -612,7 +612,7 @@ describe("DefaultCategoryPolicyEngine", () => {
       "utf8",
     );
 
-    process.env.REPO_CONDUCTOR_GH_BIN = FAKE_GH_PATH;
+    process.env.VESPER_GH_BIN = FAKE_GH_PATH;
     process.env.FAKE_GH_STATE_FILE = stateFile;
 
     const gh = new NodeGhAdapter();

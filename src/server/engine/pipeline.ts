@@ -111,7 +111,7 @@ function buildDefaultDraftPayload(
         headBranch:
           typeof cliDraft?.headBranch === "string" && cliDraft.headBranch.trim()
             ? cliDraft.headBranch.trim()
-            : `conductor/task-${task.id.slice(0, 8)}`,
+            : `vesper/task-${task.id.slice(0, 8)}`,
         baseBranch:
           typeof cliDraft?.baseBranch === "string" && cliDraft.baseBranch.trim()
             ? cliDraft.baseBranch.trim()
@@ -176,7 +176,8 @@ export class ExecutionPipeline {
     private readonly telemetry: TelemetryService,
     workspacesRoot?: string,
   ) {
-    this.workspacesRoot = workspacesRoot ?? process.env.REPO_WORKSPACES_DIR ?? "./data/workspaces";
+    this.workspacesRoot =
+      workspacesRoot ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
   }
 
   async approveAndExecute(taskId: string): Promise<KanbanTask> {
@@ -551,7 +552,7 @@ export class ExecutionPipeline {
         await this.git.fetch(cloneRes.repoPath);
 
         if (task.actionType === "open_pr") {
-          const branchName = `conductor/task-${task.id.slice(0, 8)}`;
+          const branchName = `vesper/task-${task.id.slice(0, 8)}`;
           const checkout = await this.git.checkoutBranch(cloneRes.repoPath, branchName, true);
           if (!checkout.ok) {
             gitError = checkout.stderr || `Failed to checkout branch ${branchName}`;
@@ -899,7 +900,7 @@ export class ExecutionPipeline {
         );
         return;
       case "create_pr": {
-        const headBranch = payload.headBranch ?? "conductor/auto-pr";
+        const headBranch = payload.headBranch ?? "vesper/auto-pr";
         const baseBranch = payload.baseBranch ?? defaultBranch;
         const pushRes = await this.git.commitAndPush(
           workspacePath,

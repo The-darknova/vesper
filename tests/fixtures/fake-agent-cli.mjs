@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 const mode = process.env.FAKE_AGENT_MODE || "json";
-const provider = process.env.REPO_CONDUCTOR_PROVIDER || "unknown";
-const model = process.env.REPO_CONDUCTOR_MODEL || "";
+const provider = process.env.VESPER_PROVIDER || "unknown";
+const model = process.env.VESPER_MODEL || "";
 const argv = process.argv.slice(2);
 
 function extractPrompt(args) {

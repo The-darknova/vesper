@@ -114,7 +114,7 @@ if (resource === "issue") {
     const url = `https://github.com/${repoSlug}/issues/${num}#issuecomment-${issue.comments.length + 1}`;
     issue.comments.push({
       id: commentId,
-      author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+      author: process.env.FAKE_GH_USER || "vesper-bot",
       body: typeof flags.body === "string" ? flags.body : "",
       createdAt: nowIso,
     });
@@ -169,7 +169,7 @@ if (resource === "issue") {
       title: typeof flags.title === "string" ? flags.title : `Issue #${nextNum}`,
       body: typeof flags.body === "string" ? flags.body : "",
       state: "OPEN",
-      author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+      author: process.env.FAKE_GH_USER || "vesper-bot",
       labels,
       assignees: [],
       comments: [],
@@ -212,7 +212,7 @@ if (resource === "pr") {
     const url = `https://github.com/${repoSlug}/pull/${num}#issuecomment-${pr.comments.length + 1}`;
     pr.comments.push({
       id: commentId,
-      author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+      author: process.env.FAKE_GH_USER || "vesper-bot",
       body: typeof flags.body === "string" ? flags.body : "",
       createdAt: nowIso,
     });
@@ -236,7 +236,7 @@ if (resource === "pr") {
     if (typeof flags.body === "string" && flags.body.length > 0) {
       pr.comments.push({
         id: `prr-${pr.comments.length + 1}`,
-        author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+        author: process.env.FAKE_GH_USER || "vesper-bot",
         body: flags.body,
         createdAt: nowIso,
       });
@@ -256,7 +256,7 @@ if (resource === "pr") {
       if (!Array.isArray(pr.comments)) pr.comments = [];
       pr.comments.push({
         id: `prclose-${pr.comments.length + 1}`,
-        author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+        author: process.env.FAKE_GH_USER || "vesper-bot",
         body: flags.comment,
         createdAt: nowIso,
       });
@@ -293,7 +293,7 @@ if (resource === "pr") {
       title: typeof flags.title === "string" ? flags.title : `PR #${nextNum}`,
       body: typeof flags.body === "string" ? flags.body : "",
       state: "OPEN",
-      author: process.env.FAKE_GH_USER || "repo-conductor-bot",
+      author: process.env.FAKE_GH_USER || "vesper-bot",
       headRefName: typeof flags.head === "string" ? flags.head : "feature/fix",
       baseRefName: typeof flags.base === "string" ? flags.base : "main",
       mergeable: "MERGEABLE",

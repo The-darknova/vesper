@@ -408,7 +408,7 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
   let closeDb: () => void;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "repo-conductor-m3-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vesper-m3-"));
     dbPath = path.join(tmpDir, "test.db");
     const { db } = initializeDatabase(dbPath);
     closeDb = () => db.close();

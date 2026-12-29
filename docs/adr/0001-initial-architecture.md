@@ -5,7 +5,7 @@
 
 ## Context
 
-Repo Conductor needs to run locally as a reliable, self-hosted orchestration service driving real `git`, `gh`, and local agent CLI processes while presenting a responsive web UI with real-time telemetry and strict human-in-the-loop (HITL) risk gating.
+Vesper needs to run locally as a reliable, self-hosted orchestration service driving real `git`, `gh`, and local agent CLI processes while presenting a responsive web UI with real-time telemetry and strict human-in-the-loop (HITL) risk gating.
 
 ## Decision
 

@@ -164,16 +164,16 @@ export class NodeAgentCliRunner implements AgentCliRunner {
       };
     }
 
-    const overrideBin = process.env.REPO_CONDUCTOR_AGENT_BIN?.trim();
+    const overrideBin = process.env.VESPER_AGENT_BIN?.trim();
     const bin = overrideBin && overrideBin.length > 0 ? overrideBin : built.bin;
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
 
     const env: Record<string, string> = {
       ...(request.env ?? {}),
-      REPO_CONDUCTOR_PROVIDER: request.provider,
+      VESPER_PROVIDER: request.provider,
     };
     if (request.model?.trim()) {
-      env.REPO_CONDUCTOR_MODEL = request.model.trim();
+      env.VESPER_MODEL = request.model.trim();
     }
 
     const res = await this.runner.runCommand(bin, built.args, {

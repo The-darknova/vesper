@@ -1,5 +1,5 @@
 {
-  "name": "repo-conductor",
+  "name": "vesper",
   "version": "1.0.0",
   "description": "Local self-hosted multi-agent repository orchestration bot and human-in-the-loop Kanban dashboard",
   "scripts": {

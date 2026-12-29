@@ -1,4 +1,4 @@
-# Repo Conductor
+# Vesper
 
 Local, self-hosted multi-agent repository orchestration service and human-in-the-loop Kanban dashboard bridging local agent CLIs, `git`, and GitHub (`gh`) across Maintainer, Collaborator, and Open Source Contributor workflows.
 

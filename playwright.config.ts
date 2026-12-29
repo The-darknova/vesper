@@ -4,8 +4,8 @@ import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 
 const e2ePort = 3100;
-const e2eRootDir = path.join(os.tmpdir(), "repo-conductor-playwright-e2e");
-const e2eDbPath = path.join(e2eRootDir, "repo-conductor.db");
+const e2eRootDir = path.join(os.tmpdir(), "vesper-playwright-e2e");
+const e2eDbPath = path.join(e2eRootDir, "vesper.db");
 const e2eWorkspacesDir = path.join(e2eRootDir, "workspaces");
 const e2eGhStateFile = path.join(e2eRootDir, "fake-gh-state.json");
 const fakeGhBin = path.resolve(process.cwd(), "tests/fixtures/fake-gh.mjs");
@@ -62,11 +62,11 @@ export default defineConfig({
     env: {
       ...process.env,
       PORT: String(e2ePort),
-      REPO_CONDUCTOR_HOST: "127.0.0.1",
-      REPO_CONDUCTOR_DB_PATH: e2eDbPath,
-      REPO_WORKSPACES_DIR: e2eWorkspacesDir,
-      REPO_CONDUCTOR_GH_BIN: fakeGhBin,
-      REPO_CONDUCTOR_AGENT_BIN: fakeAgentBin,
+      VESPER_HOST: "127.0.0.1",
+      VESPER_DB_PATH: e2eDbPath,
+      VESPER_WORKSPACES_DIR: e2eWorkspacesDir,
+      VESPER_GH_BIN: fakeGhBin,
+      VESPER_AGENT_BIN: fakeAgentBin,
       FAKE_GH_STATE_FILE: e2eGhStateFile,
     },
   },

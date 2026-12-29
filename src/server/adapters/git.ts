@@ -73,7 +73,7 @@ export class NodeGitAdapter implements GitAdapter {
     this.runner = options.runner ?? new NodeSubprocessRunner();
     this.gitBin = options.gitBin ?? process.env.GIT_BIN ?? "git";
     this.workspacesDir =
-      options.workspacesDir ?? process.env.REPO_WORKSPACES_DIR ?? "./data/workspaces";
+      options.workspacesDir ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
   }
 
   private async runGit(args: string[], cwd?: string) {
@@ -262,15 +262,7 @@ export class NodeGitAdapter implements GitAdapter {
     }
 
     const commitRes = await this.runGit(
-      [
-        "-c",
-        "user.name=Repo Conductor",
-        "-c",
-        "user.email=repo-conductor@local",
-        "commit",
-        "-m",
-        message,
-      ],
+      ["-c", "user.name=Vesper", "-c", "user.email=vesper@local", "commit", "-m", message],
       repoPath,
     );
     if (commitRes.exitCode !== 0) {

@@ -99,9 +99,9 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
   const cleanupTasks: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
-    delete process.env.REPO_CONDUCTOR_GH_BIN;
+    delete process.env.VESPER_GH_BIN;
     delete process.env.FAKE_GH_STATE_FILE;
-    delete process.env.REPO_CONDUCTOR_AGENT_BIN;
+    delete process.env.VESPER_AGENT_BIN;
     delete process.env.FAKE_AGENT_MODE;
 
     while (cleanupTasks.length > 0) {
@@ -114,7 +114,7 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
 
   it("exercises health, overview, live SSE stream, SPA fallback, Fleet CRUD, Orchestration, Checker, and Kanban HITL workflows", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-m4-int-"));
-    const dbPath = path.join(tmpDir, "conductor.db");
+    const dbPath = path.join(tmpDir, "vesper.db");
     const workspacesDir = path.join(tmpDir, "workspaces");
     const ghStateFile = path.join(tmpDir, "gh-state.json");
     const clientDistDir = path.join(tmpDir, "dist-client");
@@ -223,9 +223,9 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
       "utf8",
     );
 
-    process.env.REPO_CONDUCTOR_GH_BIN = FAKE_GH_PATH;
+    process.env.VESPER_GH_BIN = FAKE_GH_PATH;
     process.env.FAKE_GH_STATE_FILE = ghStateFile;
-    process.env.REPO_CONDUCTOR_AGENT_BIN = FAKE_AGENT_PATH;
+    process.env.VESPER_AGENT_BIN = FAKE_AGENT_PATH;
     process.env.FAKE_AGENT_MODE = "json";
 
     const live = await createLiveServer({

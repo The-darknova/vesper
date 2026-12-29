@@ -57,7 +57,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const telemetry = new TelemetryService(db, repos);
 
   const workspacesDir =
-    options.workspacesDir ?? process.env.REPO_WORKSPACES_DIR ?? "./data/workspaces";
+    options.workspacesDir ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
   const git = options.git ?? new NodeGitAdapter({ workspacesDir });
   const gh = options.gh ?? new NodeGhAdapter();
   const agentCli = options.agentCli ?? new NodeAgentCliRunner();

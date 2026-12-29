@@ -187,7 +187,7 @@ export class OrchestratorEngine {
       }
 
       const prompt = [
-        "You are the Repo Conductor Orchestrator.",
+        "You are the Vesper Orchestrator.",
         "Revise the Kanban task proposal based on the user's feedback.",
         `Repository: ${repo ? `${repo.owner}/${repo.name} (${repo.category})` : existing.repoId}`,
         `Current Title: ${existing.title}`,

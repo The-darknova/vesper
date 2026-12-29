@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
 
-export const E2E_ROOT_DIR = path.join(os.tmpdir(), "repo-conductor-playwright-e2e");
+export const E2E_ROOT_DIR = path.join(os.tmpdir(), "vesper-playwright-e2e");
 export const E2E_GH_STATE_FILE = path.join(E2E_ROOT_DIR, "fake-gh-state.json");
 
 export interface FakeGhRepoState {
@@ -227,7 +227,7 @@ export function seedE2eFixtures(): SeededE2eFixtures {
             title: "Implement exponential retry backoff",
             body: "Adds retry helper for transient HTTP errors.",
             state: "OPEN",
-            author: "repo-conductor-bot",
+            author: "vesper-bot",
             headRefName: "main",
             baseRefName: "main",
             mergeable: "MERGEABLE",

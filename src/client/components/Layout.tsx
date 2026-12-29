@@ -252,7 +252,7 @@ export function Layout({
               </div>
               <div>
                 <div className="text-sm font-bold tracking-wider uppercase text-slate-100">
-                  Repo Conductor
+                  Vesper
                 </div>
                 <div className="text-[11px] font-mono text-slate-400">HITL Agent Control Room</div>
               </div>

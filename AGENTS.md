@@ -1,6 +1,6 @@
-# Repo Conductor - Agent Instructions
+# Vesper - Agent Instructions
 
-Repo Conductor is a local, self-hosted multi-agent repository orchestration service and human-in-the-loop Kanban dashboard bridging local agent CLIs, `git`, and GitHub (`gh`) across Maintainer, Collaborator, and Open Source Contributor workflows.
+Vesper is a local, self-hosted multi-agent repository orchestration service and human-in-the-loop Kanban dashboard bridging local agent CLIs, `git`, and GitHub (`gh`) across Maintainer, Collaborator, and Open Source Contributor workflows.
 
 This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.md`, `CLAUDE.md`) stay thin and must not duplicate rules.
 

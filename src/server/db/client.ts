@@ -15,7 +15,7 @@ export const SERVER_RESTART_BLOCKING_REASON =
   "SERVER_RESTART_RECOVERY: Task execution was interrupted by a process restart.";
 
 export function openDatabase(
-  dbPath: string = process.env.REPO_CONDUCTOR_DB_PATH ?? "./data/repo-conductor.db",
+  dbPath: string = process.env.VESPER_DB_PATH ?? "./data/vesper.db",
 ): DatabaseSync {
   if (dbPath !== ":memory:") {
     const resolvedDir = path.dirname(path.resolve(dbPath));

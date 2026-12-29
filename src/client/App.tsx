@@ -1,0 +1,128 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { OverviewResponse } from "../shared/api.js";
+import type { ActivityEvent } from "../shared/types.js";
+import { type AppRoute, Layout } from "./components/Layout.js";
+import { apiClient } from "./lib/api-client.js";
+import { useSse } from "./lib/use-sse.js";
+import { FleetPage } from "./pages/FleetPage.js";
+import { KanbanPage } from "./pages/KanbanPage.js";
+import { OrchestrationPage } from "./pages/OrchestrationPage.js";
+import { OverviewPage } from "./pages/OverviewPage.js";
+
+function parseRoute(pathname: string): AppRoute {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/fleet") return "/fleet";
+  if (clean === "/orchestration") return "/orchestration";
+  if (clean === "/kanban") return "/kanban";
+  return "/";
+}
+
+export function App() {
+  const [route, setRoute] = useState<AppRoute>(() =>
+    typeof window !== "undefined" ? parseRoute(window.location.pathname) : "/",
+  );
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(true);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+
+  const refreshTimerRef = useRef<number | null>(null);
+
+  const fetchOverview = useCallback(async () => {
+    try {
+      setOverviewError(null);
+      const data = await apiClient.getOverview();
+      setOverview(data);
+    } catch (err) {
+      setOverviewError(err instanceof Error ? err.message : "Failed to fetch overview telemetry.");
+    } finally {
+      setOverviewLoading(false);
+    }
+  }, []);
+
+  const triggerGlobalRefresh = useCallback(() => {
+    setRefreshSignal((prev) => prev + 1);
+    void fetchOverview();
+  }, [fetchOverview]);
+
+  const scheduleCoalescedRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      triggerGlobalRefresh();
+    }, 150);
+  }, [triggerGlobalRefresh]);
+
+  useEffect(() => {
+    void fetchOverview();
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, [fetchOverview]);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setRoute(parseRoute(window.location.pathname));
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  const navigate = useCallback((nextRoute: AppRoute) => {
+    if (typeof window !== "undefined") {
+      const current = parseRoute(window.location.pathname);
+      if (current !== nextRoute) {
+        window.history.pushState({}, "", nextRoute);
+      }
+    }
+    setRoute(nextRoute);
+  }, []);
+
+  const handleSseActivity = useCallback((event: ActivityEvent) => {
+    setOverview((prev) => {
+      if (!prev) return prev;
+      const deduped = prev.recentEvents.filter((item) => item.id !== event.id);
+      return {
+        ...prev,
+        recentEvents: [event, ...deduped].slice(0, 100),
+      };
+    });
+  }, []);
+
+  const { status: sseStatus, lastEventAt } = useSse({
+    onActivity: handleSseActivity,
+    onStateChanged: scheduleCoalescedRefresh,
+  });
+
+  return (
+    <Layout
+      currentRoute={route}
+      onNavigate={navigate}
+      sseStatus={sseStatus}
+      lastEventAt={lastEventAt}
+      kpis={overview?.kpis ?? null}
+    >
+      {route === "/" && (
+        <OverviewPage
+          overview={overview}
+          loading={overviewLoading}
+          error={overviewError}
+          onRefresh={() => void fetchOverview()}
+        />
+      )}
+      {route === "/fleet" && (
+        <FleetPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+      )}
+      {route === "/orchestration" && (
+        <OrchestrationPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+      )}
+      {route === "/kanban" && (
+        <KanbanPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+      )}
+    </Layout>
+  );
+}

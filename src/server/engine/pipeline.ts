@@ -1,0 +1,941 @@
+import path from "node:path";
+import type {
+  AgentCliRunner,
+  CategoryPolicyEngine,
+  GhAdapter,
+  GhIssueDetail,
+  GhPullRequestDetail,
+  GitAdapter,
+} from "../../shared/contracts.js";
+import type {
+  AuditorValidationResult,
+  DraftPublicPayload,
+  KanbanTask,
+  Repository,
+  WorkerExecutionResult,
+} from "../../shared/types.js";
+import type { DbRepositories } from "../db/repositories.js";
+import { evaluateRiskGate } from "./gating.js";
+import { InvalidTaskTransitionError, TaskNotFoundError } from "./orchestrator.js";
+import type { TelemetryService } from "./telemetry.js";
+
+function appendUniqueReason(existing: string[], candidate: string): string[] {
+  const trimmed = candidate.trim();
+  if (!trimmed || existing.includes(trimmed)) {
+    return existing;
+  }
+  return [...existing, trimmed];
+}
+
+function parseNumericRef(sourceRef: string): number {
+  const cleaned = sourceRef.replace(/^#/, "").trim();
+  const parsed = Number.parseInt(cleaned, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+function buildDefaultDraftPayload(
+  task: KanbanTask,
+  repo: Repository,
+  cliParsed: Record<string, unknown> | null,
+  cliStdout: string,
+): DraftPublicPayload | null {
+  const repoSlug = `${repo.owner}/${repo.name}`;
+  const refNum = parseNumericRef(task.sourceRef);
+
+  const cliDraft =
+    cliParsed?.draftPayload && typeof cliParsed.draftPayload === "object"
+      ? (cliParsed.draftPayload as Record<string, unknown>)
+      : null;
+
+  const draftBody =
+    (typeof cliDraft?.body === "string" && cliDraft.body.trim()) ||
+    (typeof cliParsed?.summary === "string" && cliParsed.summary.trim()) ||
+    cliStdout.trim() ||
+    task.proposedAction;
+
+  switch (task.actionType) {
+    case "validated_merge":
+      return {
+        kind: "merge_pr",
+        repoSlug,
+        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        mergeMethod:
+          cliDraft?.mergeMethod === "merge" ||
+          cliDraft?.mergeMethod === "squash" ||
+          cliDraft?.mergeMethod === "rebase"
+            ? cliDraft.mergeMethod
+            : "squash",
+      };
+    case "reject_pr":
+      return {
+        kind: "review_pr",
+        repoSlug,
+        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        reviewEvent: "REQUEST_CHANGES",
+        body: draftBody,
+        closeAfterComment: cliDraft?.closeAfterComment === true,
+      };
+    case "claim_or_attribution":
+      return {
+        kind: "comment_issue",
+        repoSlug,
+        issueNumber: typeof cliDraft?.issueNumber === "number" ? cliDraft.issueNumber : refNum,
+        body:
+          typeof cliDraft?.body === "string" && cliDraft.body.trim()
+            ? cliDraft.body
+            : `Claiming issue #${refNum} in accordance with repository guidelines: ${task.proposedAction}`,
+      };
+    case "public_comment":
+      return task.sourceType === "pr"
+        ? {
+            kind: "comment_pr",
+            repoSlug,
+            prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+            body: draftBody,
+          }
+        : {
+            kind: "comment_issue",
+            repoSlug,
+            issueNumber: typeof cliDraft?.issueNumber === "number" ? cliDraft.issueNumber : refNum,
+            body: draftBody,
+          };
+    case "open_pr":
+      return {
+        kind: "create_pr",
+        repoSlug,
+        title:
+          typeof cliDraft?.title === "string" && cliDraft.title.trim()
+            ? cliDraft.title.trim()
+            : task.title,
+        body: draftBody,
+        headBranch:
+          typeof cliDraft?.headBranch === "string" && cliDraft.headBranch.trim()
+            ? cliDraft.headBranch.trim()
+            : `conductor/task-${task.id.slice(0, 8)}`,
+        baseBranch:
+          typeof cliDraft?.baseBranch === "string" && cliDraft.baseBranch.trim()
+            ? cliDraft.baseBranch.trim()
+            : repo.defaultBranch,
+        commitMessage:
+          typeof cliDraft?.commitMessage === "string" && cliDraft.commitMessage.trim()
+            ? cliDraft.commitMessage.trim()
+            : `feat: ${task.title}`,
+      };
+    case "iterate_pr":
+      return {
+        kind: "iterate_pr",
+        repoSlug,
+        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        body: draftBody,
+        headBranch:
+          typeof cliDraft?.headBranch === "string" && cliDraft.headBranch.trim()
+            ? cliDraft.headBranch.trim()
+            : undefined,
+        commitMessage:
+          typeof cliDraft?.commitMessage === "string" && cliDraft.commitMessage.trim()
+            ? cliDraft.commitMessage.trim()
+            : `chore: address review feedback for PR #${refNum}`,
+      };
+    case "file_issue":
+      return {
+        kind: "create_issue",
+        repoSlug,
+        title:
+          typeof cliDraft?.title === "string" && cliDraft.title.trim()
+            ? cliDraft.title.trim()
+            : task.title,
+        body: draftBody,
+        labels: Array.isArray(cliDraft?.labels)
+          ? cliDraft.labels.filter((l): l is string => typeof l === "string")
+          : ["bug"],
+      };
+    case "internal_triage":
+    case "code_review":
+    case "e2e_verification":
+    case "conflict_resolution":
+      return task.riskTier === "external_public_action"
+        ? {
+            kind: task.sourceType === "pr" ? "comment_pr" : "comment_issue",
+            repoSlug,
+            ...(task.sourceType === "pr" ? { prNumber: refNum } : { issueNumber: refNum }),
+            body: draftBody,
+          }
+        : null;
+  }
+}
+
+export class ExecutionPipeline {
+  private readonly workspacesRoot: string;
+
+  constructor(
+    private readonly repos: DbRepositories,
+    private readonly git: GitAdapter,
+    private readonly gh: GhAdapter,
+    private readonly agentCli: AgentCliRunner,
+    private readonly policy: CategoryPolicyEngine,
+    private readonly telemetry: TelemetryService,
+    workspacesRoot?: string,
+  ) {
+    this.workspacesRoot = workspacesRoot ?? process.env.REPO_WORKSPACES_DIR ?? "./data/workspaces";
+  }
+
+  async approveAndExecute(taskId: string): Promise<KanbanTask> {
+    const initialTask = this.repos.tasks.getById(taskId);
+    if (!initialTask) {
+      throw new TaskNotFoundError(taskId);
+    }
+
+    if (initialTask.status !== "queued_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot approve task ${taskId} from status '${initialTask.status}'. Expected 'queued_for_approval'.`,
+      );
+    }
+
+    const repo = this.repos.repos.getById(initialTask.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${initialTask.repoId}`);
+    }
+
+    let task =
+      this.repos.tasks.update(taskId, {
+        status: "approved_dispatched",
+      }) ?? initialTask;
+
+    this.telemetry.emitActivity({
+      botId: task.assignedBotId,
+      repoId: task.repoId,
+      taskId: task.id,
+      eventType: "task_approved",
+      status: "info",
+      message: `Approved "${task.title}" for worker execution.`,
+    });
+    this.telemetry.emitStateChanged("task", "updated", task.id);
+
+    // Hard code-enforced guard for Open Source Contributor implementation/PR actions.
+    if (task.category === "contributor" && task.actionType === "open_pr") {
+      const guard = await this.policy.assertContributorPreImplementationGuard(repo, task, this.gh);
+      if (!guard.allowed) {
+        const reason =
+          guard.blockingReason ??
+          "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
+        const blockedTask =
+          this.repos.tasks.update(task.id, {
+            status: "waiting_for_approval",
+            attributionVerified: guard.attributionVerified,
+            guidelinesChecked: guard.guidelinesChecked,
+            blockingReasons: appendUniqueReason(task.blockingReasons, reason),
+          }) ?? task;
+
+        this.telemetry.emitActivity({
+          botId: task.assignedBotId,
+          repoId: task.repoId,
+          taskId: task.id,
+          eventType: "policy_blocked",
+          status: "warning",
+          message: reason,
+          metadata: {
+            category: task.category,
+            actionType: task.actionType,
+            attributionRule: repo.attributionRule,
+          },
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        return blockedTask;
+      }
+
+      task =
+        this.repos.tasks.update(task.id, {
+          attributionVerified: guard.attributionVerified,
+          guidelinesChecked: guard.guidelinesChecked,
+        }) ?? task;
+    }
+
+    const workerResult = await this.runWorkerPhase(task, repo);
+    task =
+      this.repos.tasks.update(task.id, {
+        workerResult,
+        status: "auditing",
+      }) ?? task;
+    this.telemetry.emitStateChanged("task", "updated", task.id);
+
+    const auditorResult = await this.runAuditorPhase(task, repo, workerResult);
+    task =
+      this.repos.tasks.update(task.id, {
+        auditorResult,
+      }) ?? task;
+
+    const gate = evaluateRiskGate(task, workerResult, auditorResult);
+    const repoSlug = `${repo.owner}/${repo.name}`;
+
+    if (gate.shouldExecuteMerge) {
+      const prNumber = workerResult.draftPayload?.prNumber ?? parseNumericRef(task.sourceRef);
+      const mergeMethod = workerResult.draftPayload?.mergeMethod ?? "squash";
+      try {
+        const mergeResult = await this.gh.mergePr(repoSlug, prNumber, mergeMethod);
+        if (mergeResult.merged) {
+          const doneTask =
+            this.repos.tasks.update(task.id, {
+              status: "done",
+              blockingReasons: [],
+            }) ?? task;
+
+          this.telemetry.emitActivity({
+            botId: task.auditorBotId,
+            repoId: task.repoId,
+            taskId: task.id,
+            eventType: "task_merged",
+            status: "success",
+            message: `Merged PR #${prNumber} on ${repoSlug}: ${mergeResult.message}`,
+            durationMs: workerResult.durationMs + auditorResult.durationMs,
+          });
+          this.telemetry.emitStateChanged("task", "updated", task.id);
+          return doneTask;
+        }
+
+        const waitingReasons = appendUniqueReason(
+          gate.blockingReasons,
+          `MERGE_FAILED: ${mergeResult.message}`,
+        );
+        const waitingTask =
+          this.repos.tasks.update(task.id, {
+            status: "waiting_for_approval",
+            blockingReasons: waitingReasons,
+          }) ?? task;
+
+        this.telemetry.emitActivity({
+          botId: task.auditorBotId,
+          repoId: task.repoId,
+          taskId: task.id,
+          eventType: "task_waiting_approval",
+          status: "warning",
+          message: `PR #${prNumber} merge did not complete: ${mergeResult.message}`,
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        return waitingTask;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        const waitingReasons = appendUniqueReason(gate.blockingReasons, `MERGE_ERROR: ${errMsg}`);
+        const waitingTask =
+          this.repos.tasks.update(task.id, {
+            status: "waiting_for_approval",
+            blockingReasons: waitingReasons,
+          }) ?? task;
+
+        this.telemetry.emitActivity({
+          botId: task.auditorBotId,
+          repoId: task.repoId,
+          taskId: task.id,
+          eventType: "task_waiting_approval",
+          status: "error",
+          message: `PR #${prNumber} merge threw error: ${errMsg}`,
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        return waitingTask;
+      }
+    }
+
+    const finalTask =
+      this.repos.tasks.update(task.id, {
+        status: gate.nextStatus,
+        blockingReasons: gate.blockingReasons,
+      }) ?? task;
+
+    this.telemetry.emitActivity({
+      botId: task.auditorBotId ?? task.assignedBotId,
+      repoId: task.repoId,
+      taskId: task.id,
+      eventType: gate.nextStatus === "done" ? "task_done" : "task_waiting_approval",
+      status: gate.nextStatus === "done" ? "success" : "warning",
+      message:
+        gate.nextStatus === "done"
+          ? `Completed "${finalTask.title}" (${finalTask.riskTier}).`
+          : `Paused "${finalTask.title}" in waiting_for_approval.`,
+      durationMs: workerResult.durationMs + auditorResult.durationMs,
+      metadata: {
+        riskTier: finalTask.riskTier,
+        blockingReasons: gate.blockingReasons,
+      },
+    });
+    this.telemetry.emitStateChanged("task", "updated", task.id);
+    return finalTask;
+  }
+
+  async approveFinalExecution(taskId: string): Promise<KanbanTask> {
+    const task = this.repos.tasks.getById(taskId);
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+
+    if (task.status !== "waiting_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot run final approval for task ${taskId} from status '${task.status}'. Expected 'waiting_for_approval'.`,
+      );
+    }
+
+    const repo = this.repos.repos.getById(task.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${task.repoId}`);
+    }
+
+    // Re-enforce contributor guard before any public PR/implementation execution.
+    if (task.category === "contributor" && task.actionType === "open_pr") {
+      const guard = await this.policy.assertContributorPreImplementationGuard(repo, task, this.gh);
+      if (!guard.allowed) {
+        const reason =
+          guard.blockingReason ??
+          "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
+        const blocked =
+          this.repos.tasks.update(task.id, {
+            status: "waiting_for_approval",
+            attributionVerified: guard.attributionVerified,
+            guidelinesChecked: guard.guidelinesChecked,
+            blockingReasons: appendUniqueReason(task.blockingReasons, reason),
+          }) ?? task;
+
+        this.telemetry.emitActivity({
+          botId: task.assignedBotId,
+          repoId: task.repoId,
+          taskId: task.id,
+          eventType: "policy_blocked",
+          status: "warning",
+          message: reason,
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        return blocked;
+      }
+    }
+
+    const payload =
+      task.workerResult?.draftPayload ?? buildDefaultDraftPayload(task, repo, null, "");
+    const repoSlug = `${repo.owner}/${repo.name}`;
+    const workspacePath = repo.localPath ?? path.join(this.workspacesRoot, repo.id);
+    const startTime = Date.now();
+
+    try {
+      if (payload) {
+        await this.executeDraftPayload(payload, repoSlug, workspacePath, repo.defaultBranch);
+      }
+
+      const doneTask =
+        this.repos.tasks.update(task.id, {
+          status: "done",
+          blockingReasons: [],
+          ...(task.actionType === "claim_or_attribution" ? { attributionVerified: true } : {}),
+        }) ?? task;
+
+      this.telemetry.emitActivity({
+        botId: task.assignedBotId,
+        repoId: task.repoId,
+        taskId: task.id,
+        eventType: "task_final_executed",
+        status: "success",
+        message: `Published final action (${payload?.kind ?? task.actionType}) for "${doneTask.title}".`,
+        durationMs: Date.now() - startTime,
+        metadata: { kind: payload?.kind ?? task.actionType },
+      });
+      this.telemetry.emitStateChanged("task", "updated", task.id);
+      return doneTask;
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const updated =
+        this.repos.tasks.update(task.id, {
+          status: "waiting_for_approval",
+          blockingReasons: appendUniqueReason(
+            task.blockingReasons,
+            `FINAL_EXECUTION_FAILED: ${errorMessage}`,
+          ),
+        }) ?? task;
+
+      this.telemetry.emitActivity({
+        botId: task.assignedBotId,
+        repoId: task.repoId,
+        taskId: task.id,
+        eventType: "task_final_failed",
+        status: "error",
+        message: `Final execution failed for "${task.title}": ${errorMessage}`,
+        durationMs: Date.now() - startTime,
+      });
+      this.telemetry.emitStateChanged("task", "updated", task.id);
+      return updated;
+    }
+  }
+
+  async rejectTask(taskId: string, reason?: string): Promise<KanbanTask> {
+    const existing = this.repos.tasks.getById(taskId);
+    if (!existing) {
+      throw new TaskNotFoundError(taskId);
+    }
+
+    if (existing.status === "done") {
+      throw new InvalidTaskTransitionError(`Cannot reject task ${taskId} that is already done.`);
+    }
+
+    const trimmedReason = reason?.trim();
+    if (trimmedReason) {
+      this.repos.tasks.appendComment(taskId, "user", `Rejected: ${trimmedReason}`);
+    }
+
+    const rejected =
+      this.repos.tasks.update(taskId, {
+        status: "rejected",
+      }) ?? existing;
+
+    this.telemetry.emitActivity({
+      botId: existing.assignedBotId,
+      repoId: existing.repoId,
+      taskId: existing.id,
+      eventType: "task_rejected",
+      status: "info",
+      message: trimmedReason
+        ? `Rejected "${existing.title}": ${trimmedReason}`
+        : `Rejected "${existing.title}".`,
+    });
+    this.telemetry.emitStateChanged("task", "updated", taskId);
+    return rejected;
+  }
+
+  private async runWorkerPhase(task: KanbanTask, repo: Repository): Promise<WorkerExecutionResult> {
+    const workerBot =
+      (task.assignedBotId ? this.repos.bots.getById(task.assignedBotId) : null) ??
+      this.repos.bots.getByRole("implementer") ??
+      this.repos.bots.getByRole("triage");
+
+    const botId = workerBot?.id ?? "worker";
+    const botName = workerBot?.name ?? "Worker";
+    const repoSlug = `${repo.owner}/${repo.name}`;
+    const workspacePath = repo.localPath ?? path.join(this.workspacesRoot, repo.id);
+    const startTime = Date.now();
+
+    if (workerBot) {
+      this.repos.bots.setRunning(workerBot.id, `Working on ${task.title}`, task.id);
+      this.telemetry.emitStateChanged("bot", "updated", workerBot.id);
+    }
+
+    this.telemetry.emitActivity({
+      botId: workerBot?.id ?? null,
+      repoId: repo.id,
+      taskId: task.id,
+      eventType: "worker_started",
+      status: "running",
+      message: `${botName} started working on "${task.title}" (${task.actionType}).`,
+    });
+
+    try {
+      let issueDetail: GhIssueDetail | null = null;
+      let prDetail: GhPullRequestDetail | null = null;
+
+      if (task.sourceType === "issue") {
+        try {
+          issueDetail = await this.gh.viewIssue(repoSlug, parseNumericRef(task.sourceRef));
+        } catch {
+          // Issue lookup may not apply in synthetic tests; continue safely.
+        }
+      } else if (task.sourceType === "pr") {
+        try {
+          prDetail = await this.gh.viewPr(repoSlug, parseNumericRef(task.sourceRef));
+        } catch {
+          // PR lookup may not apply in synthetic tests; continue safely.
+        }
+      }
+
+      let checksPassed = true;
+      let checkOutput = "";
+      let hasMergeConflicts = prDetail?.mergeable === "CONFLICTING";
+      let conflictFiles: string[] = [];
+      let gitError: string | null = null;
+      const artifacts: string[] = [];
+
+      try {
+        const cloneRes = await this.git.ensureClone(repo.url, workspacePath, repo.defaultBranch);
+        artifacts.push(cloneRes.repoPath);
+        await this.git.fetch(cloneRes.repoPath);
+
+        if (task.actionType === "open_pr") {
+          const branchName = `conductor/task-${task.id.slice(0, 8)}`;
+          const checkout = await this.git.checkoutBranch(cloneRes.repoPath, branchName, true);
+          if (!checkout.ok) {
+            gitError = checkout.stderr || `Failed to checkout branch ${branchName}`;
+          } else {
+            artifacts.push(`branch:${checkout.branch}`);
+          }
+        }
+
+        if (prDetail) {
+          const conflictRes = await this.git.detectMergeConflicts(
+            cloneRes.repoPath,
+            prDetail.baseRefName,
+            prDetail.headRefName,
+          );
+          if (conflictRes.hasConflicts) {
+            hasMergeConflicts = true;
+            conflictFiles = conflictRes.conflictFiles;
+          }
+        }
+
+        const checkRes = await this.git.runWorkspaceChecks(cloneRes.repoPath);
+        checksPassed = checkRes.passed;
+        checkOutput = checkRes.output;
+        if (prDetail && !prDetail.checksPassing) {
+          checksPassed = false;
+          checkOutput = checkOutput
+            ? `${checkOutput}\nPR remote checks are failing.`
+            : "PR remote checks are failing.";
+        }
+      } catch (error) {
+        gitError = error instanceof Error ? error.message : String(error);
+      }
+
+      let cliCommand: string | undefined;
+      let cliExitCode: number | undefined;
+      let cliParsed: Record<string, unknown> | null = null;
+      let cliStdout = "";
+      let cliError: string | null = null;
+
+      if (workerBot && !gitError) {
+        const prompt = [
+          `Execute worker step for task "${task.title}" (${task.actionType}, category=${task.category}).`,
+          `Repository: ${repoSlug}`,
+          `Proposed action: ${task.proposedAction}`,
+          issueDetail ? `Issue #${issueDetail.number}: ${issueDetail.title}` : "",
+          prDetail
+            ? `PR #${prDetail.number}: ${prDetail.title} (mergeable=${prDetail.mergeable}, checksPassing=${prDetail.checksPassing})`
+            : "",
+          `Workspace checks passed: ${checksPassed}`,
+          "IMPORTANT: Do NOT perform any public GitHub writes or merges. Produce a JSON draftPayload if public action is needed.",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        try {
+          const cliRes = await this.agentCli.run({
+            provider: workerBot.cliProvider,
+            prompt,
+            model: workerBot.model || undefined,
+            customCommand: workerBot.customCommand,
+            cwd: workspacePath,
+          });
+          cliCommand = [cliRes.command, ...cliRes.args].join(" ");
+          cliExitCode = cliRes.exitCode;
+          cliParsed = cliRes.parsedJson;
+          cliStdout = cliRes.stdout;
+          if (cliRes.exitCode !== 0) {
+            cliError = cliRes.errorMessage ?? `Worker CLI exited with code ${cliRes.exitCode}.`;
+          }
+        } catch (error) {
+          cliExitCode = 1;
+          cliError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      const draftPayload = buildDefaultDraftPayload(task, repo, cliParsed, cliStdout);
+      const success = !gitError && !cliError;
+      const summary =
+        gitError ??
+        cliError ??
+        (typeof cliParsed?.summary === "string" && cliParsed.summary.trim()
+          ? cliParsed.summary.trim()
+          : cliStdout.trim() || `Executed ${task.actionType} via ${botName}.`);
+
+      const durationMs = Date.now() - startTime;
+      const result: WorkerExecutionResult = {
+        botId,
+        botName,
+        success,
+        summary,
+        durationMs,
+        checksPassed,
+        checkOutput,
+        hasMergeConflicts,
+        conflictFiles,
+        cliCommand,
+        cliExitCode,
+        draftPayload,
+        artifacts,
+        executedAt: new Date().toISOString(),
+      };
+
+      this.telemetry.emitActivity({
+        botId: workerBot?.id ?? null,
+        repoId: repo.id,
+        taskId: task.id,
+        eventType: "worker_completed",
+        status: success && checksPassed && !hasMergeConflicts ? "success" : "warning",
+        message: `${botName} finished worker phase: ${summary}`,
+        durationMs,
+        metadata: {
+          checksPassed,
+          hasMergeConflicts,
+          hasDraftPayload: Boolean(draftPayload),
+        },
+      });
+
+      return result;
+    } finally {
+      if (workerBot) {
+        this.repos.bots.setIdle(workerBot.id);
+        this.telemetry.emitStateChanged("bot", "updated", workerBot.id);
+      }
+    }
+  }
+
+  private async runAuditorPhase(
+    task: KanbanTask,
+    repo: Repository,
+    workerResult: WorkerExecutionResult,
+  ): Promise<AuditorValidationResult> {
+    const auditorBot =
+      (task.auditorBotId ? this.repos.bots.getById(task.auditorBotId) : null) ??
+      this.repos.bots.getByRole("auditor");
+
+    const auditorBotId = auditorBot?.id ?? "auditor";
+    const auditorBotName = auditorBot?.name ?? "Sentinel-Auditor";
+    const startTime = Date.now();
+
+    if (auditorBot) {
+      this.repos.bots.setRunning(auditorBot.id, `Auditing ${task.title}`, task.id);
+      this.telemetry.emitStateChanged("bot", "updated", auditorBot.id);
+    }
+
+    this.telemetry.emitActivity({
+      botId: auditorBot?.id ?? null,
+      repoId: repo.id,
+      taskId: task.id,
+      eventType: "auditor_started",
+      status: "running",
+      message: `${auditorBotName} started auditing "${task.title}".`,
+    });
+
+    try {
+      const findings: string[] = [];
+      const checksVerified =
+        workerResult.success && workerResult.checksPassed && !workerResult.hasMergeConflicts;
+
+      if (!workerResult.success) {
+        findings.push(workerResult.summary || "Worker execution failed.");
+      }
+      if (!workerResult.checksPassed) {
+        findings.push(
+          `Workspace checks failed: ${workerResult.checkOutput || "test/check command failed"}`,
+        );
+      }
+      if (workerResult.hasMergeConflicts) {
+        findings.push(
+          workerResult.conflictFiles.length > 0
+            ? `Unresolved merge conflicts in: ${workerResult.conflictFiles.join(", ")}`
+            : "Unresolved merge conflicts detected on PR branch.",
+        );
+      }
+
+      const policyCompliant = !(
+        task.category === "contributor" &&
+        task.actionType === "open_pr" &&
+        (!task.guidelinesChecked || !task.attributionVerified)
+      );
+      if (!policyCompliant) {
+        findings.push(
+          "CONTRIBUTION_ATTRIBUTION_REQUIRED: Contributor guidelines and attribution must be verified.",
+        );
+      }
+
+      let cliPassed = true;
+      let cliSummary = "";
+      if (auditorBot) {
+        const prompt = [
+          `Audit worker execution for task "${task.title}" (${task.actionType}, riskTier=${task.riskTier}).`,
+          `Worker success: ${workerResult.success}`,
+          `Checks passed: ${workerResult.checksPassed}`,
+          `Merge conflicts: ${workerResult.hasMergeConflicts}`,
+          `Policy compliant: ${policyCompliant}`,
+          `Worker summary: ${workerResult.summary}`,
+          'Respond with JSON: { "passed": boolean, "summary": string, "findings": string[] }.',
+        ].join("\n");
+
+        try {
+          const cliRes = await this.agentCli.run({
+            provider: auditorBot.cliProvider,
+            prompt,
+            model: auditorBot.model || undefined,
+            customCommand: auditorBot.customCommand,
+            cwd: repo.localPath ?? undefined,
+          });
+          if (cliRes.exitCode !== 0) {
+            cliPassed = false;
+            findings.push(
+              cliRes.errorMessage ?? `Auditor CLI exited with code ${cliRes.exitCode}.`,
+            );
+          } else if (cliRes.parsedJson) {
+            if (typeof cliRes.parsedJson.summary === "string") {
+              cliSummary = cliRes.parsedJson.summary.trim();
+            }
+            if (cliRes.parsedJson.passed === false) {
+              cliPassed = false;
+              const rawFindings = cliRes.parsedJson.findings;
+              if (Array.isArray(rawFindings)) {
+                for (const f of rawFindings) {
+                  if (typeof f === "string" && f.trim()) {
+                    findings.push(f.trim());
+                  }
+                }
+              }
+              if (findings.length === 0) {
+                findings.push(cliSummary || "Auditor rejected worker output.");
+              }
+            }
+          }
+        } catch (error) {
+          cliPassed = false;
+          findings.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      const passed = checksVerified && policyCompliant && cliPassed && findings.length === 0;
+      const summary =
+        cliSummary ||
+        (passed
+          ? `Audit passed: checks verified and ${repo.category} policy compliant.`
+          : `Audit failed with ${findings.length} finding(s): ${findings[0] ?? "validation failed"}`);
+
+      const durationMs = Date.now() - startTime;
+      const result: AuditorValidationResult = {
+        auditorBotId,
+        auditorBotName,
+        passed,
+        summary,
+        checksVerified,
+        policyCompliant,
+        findings,
+        durationMs,
+        auditedAt: new Date().toISOString(),
+      };
+
+      this.telemetry.emitActivity({
+        botId: auditorBot?.id ?? null,
+        repoId: repo.id,
+        taskId: task.id,
+        eventType: passed ? "auditor_passed" : "auditor_failed",
+        status: passed ? "success" : "warning",
+        message: `${auditorBotName}: ${summary}`,
+        durationMs,
+        metadata: { passed, checksVerified, policyCompliant, findings },
+      });
+
+      return result;
+    } finally {
+      if (auditorBot) {
+        this.repos.bots.setIdle(auditorBot.id);
+        this.telemetry.emitStateChanged("bot", "updated", auditorBot.id);
+      }
+    }
+  }
+
+  private async executeDraftPayload(
+    payload: DraftPublicPayload,
+    repoSlug: string,
+    workspacePath: string,
+    defaultBranch: string,
+  ): Promise<void> {
+    switch (payload.kind) {
+      case "comment_issue":
+        await this.gh.commentIssue(
+          payload.repoSlug || repoSlug,
+          payload.issueNumber ?? 1,
+          payload.body ?? "",
+        );
+        return;
+      case "label_issue":
+        await this.gh.labelIssue(
+          payload.repoSlug || repoSlug,
+          payload.issueNumber ?? 1,
+          payload.labels ?? [],
+        );
+        return;
+      case "assign_issue":
+        await this.gh.assignIssue(
+          payload.repoSlug || repoSlug,
+          payload.issueNumber ?? 1,
+          payload.assignees ?? [],
+        );
+        return;
+      case "comment_pr":
+        await this.gh.commentPr(
+          payload.repoSlug || repoSlug,
+          payload.prNumber ?? 1,
+          payload.body ?? "",
+        );
+        return;
+      case "review_pr": {
+        const prNumber = payload.prNumber ?? 1;
+        await this.gh.reviewPr(
+          payload.repoSlug || repoSlug,
+          prNumber,
+          payload.reviewEvent ?? "COMMENT",
+          payload.body ?? "",
+        );
+        if (payload.closeAfterComment) {
+          await this.gh.closePr(payload.repoSlug || repoSlug, prNumber);
+        }
+        return;
+      }
+      case "close_pr":
+        await this.gh.closePr(payload.repoSlug || repoSlug, payload.prNumber ?? 1, payload.body);
+        return;
+      case "merge_pr": {
+        const mergeRes = await this.gh.mergePr(
+          payload.repoSlug || repoSlug,
+          payload.prNumber ?? 1,
+          payload.mergeMethod ?? "squash",
+        );
+        if (!mergeRes.merged) {
+          throw new Error(mergeRes.message || "Pull request merge failed.");
+        }
+        return;
+      }
+      case "create_issue":
+        await this.gh.createIssue(
+          payload.repoSlug || repoSlug,
+          payload.title ?? "Automated issue report",
+          payload.body ?? "",
+          payload.labels,
+        );
+        return;
+      case "create_pr": {
+        const headBranch = payload.headBranch ?? "conductor/auto-pr";
+        const baseBranch = payload.baseBranch ?? defaultBranch;
+        const pushRes = await this.git.commitAndPush(
+          workspacePath,
+          headBranch,
+          payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`,
+        );
+        if (!pushRes.pushed) {
+          throw new Error(pushRes.message || "Failed to push branch before opening PR.");
+        }
+        await this.gh.createPr(
+          payload.repoSlug || repoSlug,
+          payload.title ?? "Automated pull request",
+          payload.body ?? "",
+          headBranch,
+          baseBranch,
+        );
+        return;
+      }
+      case "iterate_pr": {
+        if (payload.headBranch) {
+          const pushRes = await this.git.commitAndPush(
+            workspacePath,
+            payload.headBranch,
+            payload.commitMessage ?? "chore: address PR review feedback",
+          );
+          if (!pushRes.pushed) {
+            throw new Error(pushRes.message || "Failed to push updated PR branch.");
+          }
+        }
+        await this.gh.commentPr(
+          payload.repoSlug || repoSlug,
+          payload.prNumber ?? 1,
+          payload.body ?? "Updated PR to address review feedback.",
+        );
+        return;
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ const e2ePort = 3100;
 const e2eRootDir = path.join(os.tmpdir(), "repo-conductor-playwright-e2e");
 const e2eDbPath = path.join(e2eRootDir, "repo-conductor.db");
 const e2eWorkspacesDir = path.join(e2eRootDir, "workspaces");
+const e2eGhStateFile = path.join(e2eRootDir, "fake-gh-state.json");
 const fakeGhBin = path.resolve(process.cwd(), "tests/fixtures/fake-gh.mjs");
 const fakeAgentBin = path.resolve(process.cwd(), "tests/fixtures/fake-agent-cli.mjs");
 
@@ -66,6 +67,7 @@ export default defineConfig({
       REPO_WORKSPACES_DIR: e2eWorkspacesDir,
       REPO_CONDUCTOR_GH_BIN: fakeGhBin,
       REPO_CONDUCTOR_AGENT_BIN: fakeAgentBin,
+      FAKE_GH_STATE_FILE: e2eGhStateFile,
     },
   },
 });

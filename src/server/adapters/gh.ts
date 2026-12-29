@@ -1,0 +1,463 @@
+import type {
+  GhAdapter,
+  GhIssue,
+  GhIssueComment,
+  GhIssueDetail,
+  GhMergeMethod,
+  GhPullRequest,
+  GhPullRequestDetail,
+  GhReviewEvent,
+  SubprocessRunner,
+} from "../../shared/contracts.js";
+import { NodeSubprocessRunner } from "./process.js";
+
+export interface NodeGhAdapterOptions {
+  runner?: SubprocessRunner;
+  ghBin?: string;
+  timeoutMs?: number;
+}
+
+export class GhAdapterError extends Error {
+  readonly exitCode: number;
+  readonly stderr: string;
+  readonly command: string;
+  readonly args: string[];
+
+  constructor(
+    message: string,
+    details: { exitCode: number; stderr: string; command: string; args: string[] },
+  ) {
+    super(message);
+    this.name = "GhAdapterError";
+    this.exitCode = details.exitCode;
+    this.stderr = details.stderr;
+    this.command = details.command;
+    this.args = details.args;
+  }
+}
+
+type RawRecord = Record<string, unknown>;
+
+function extractAuthor(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (val && typeof val === "object" && "login" in val) {
+    const login = (val as { login?: unknown }).login;
+    if (typeof login === "string") return login;
+  }
+  return "unknown";
+}
+
+function extractLabels(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item === "string") {
+      out.push(item);
+    } else if (item && typeof item === "object" && "name" in item) {
+      const name = (item as { name?: unknown }).name;
+      if (typeof name === "string") out.push(name);
+    }
+  }
+  return out;
+}
+
+function extractAssignees(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item === "string") {
+      out.push(item);
+    } else if (item && typeof item === "object" && "login" in item) {
+      const login = (item as { login?: unknown }).login;
+      if (typeof login === "string") out.push(login);
+    }
+  }
+  return out;
+}
+
+function normalizeComments(val: unknown): GhIssueComment[] {
+  if (!Array.isArray(val)) return [];
+  return val.map((item, idx) => {
+    const rec = (item && typeof item === "object" ? item : {}) as RawRecord;
+    return {
+      id: typeof rec.id === "string" ? rec.id : String(rec.id ?? `comment-${idx + 1}`),
+      author: extractAuthor(rec.author),
+      body: typeof rec.body === "string" ? rec.body : "",
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date(0).toISOString(),
+    };
+  });
+}
+
+function normalizeIssue(raw: RawRecord): GhIssue {
+  const state = raw.state === "CLOSED" ? "CLOSED" : "OPEN";
+  return {
+    number: Number(raw.number ?? 0),
+    title: typeof raw.title === "string" ? raw.title : "",
+    state,
+    author: extractAuthor(raw.author),
+    labels: extractLabels(raw.labels),
+    assignees: extractAssignees(raw.assignees),
+    url: typeof raw.url === "string" ? raw.url : "",
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date(0).toISOString(),
+  };
+}
+
+function normalizePr(raw: RawRecord): GhPullRequest {
+  const state = raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";
+  const mergeable =
+    raw.mergeable === "MERGEABLE" || raw.mergeable === "CONFLICTING" ? raw.mergeable : "UNKNOWN";
+  const reviewDecision =
+    raw.reviewDecision === "APPROVED" ||
+    raw.reviewDecision === "CHANGES_REQUESTED" ||
+    raw.reviewDecision === "REVIEW_REQUIRED"
+      ? raw.reviewDecision
+      : null;
+
+  return {
+    number: Number(raw.number ?? 0),
+    title: typeof raw.title === "string" ? raw.title : "",
+    state,
+    author: extractAuthor(raw.author),
+    headRefName: typeof raw.headRefName === "string" ? raw.headRefName : "",
+    baseRefName: typeof raw.baseRefName === "string" ? raw.baseRefName : "main",
+    mergeable,
+    reviewDecision,
+    labels: extractLabels(raw.labels),
+    url: typeof raw.url === "string" ? raw.url : "",
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date(0).toISOString(),
+  };
+}
+
+function computeChecksPassing(raw: RawRecord): boolean {
+  if (typeof raw.checksPassing === "boolean") {
+    return raw.checksPassing;
+  }
+  const rollup = raw.statusCheckRollup;
+  if (!Array.isArray(rollup) || rollup.length === 0) {
+    return true;
+  }
+  for (const check of rollup) {
+    if (!check || typeof check !== "object") continue;
+    const rec = check as RawRecord;
+    const conclusion = typeof rec.conclusion === "string" ? rec.conclusion.toUpperCase() : "";
+    const state = typeof rec.state === "string" ? rec.state.toUpperCase() : "";
+    if (
+      conclusion === "FAILURE" ||
+      conclusion === "CANCELLED" ||
+      conclusion === "TIMED_OUT" ||
+      state === "FAILURE" ||
+      state === "ERROR"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export class NodeGhAdapter implements GhAdapter {
+  private readonly runner: SubprocessRunner;
+  private readonly explicitGhBin?: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: NodeGhAdapterOptions = {}) {
+    this.runner = options.runner ?? new NodeSubprocessRunner();
+    this.explicitGhBin = options.ghBin;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+  }
+
+  private getGhBin(): string {
+    return this.explicitGhBin ?? (process.env.REPO_CONDUCTOR_GH_BIN || "gh");
+  }
+
+  private async execGh(args: string[]): Promise<string> {
+    const bin = this.getGhBin();
+    const res = await this.runner.runCommand(bin, args, {
+      timeoutMs: this.timeoutMs,
+      env: {
+        GH_PROMPT_DISABLED: "1",
+      },
+    });
+
+    if (res.timedOut) {
+      throw new GhAdapterError(`gh command timed out after ${this.timeoutMs}ms`, {
+        exitCode: res.exitCode || 124,
+        stderr: res.stderr,
+        command: bin,
+        args,
+      });
+    }
+
+    if (res.exitCode !== 0) {
+      const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
+      throw new GhAdapterError(`gh ${args.slice(0, 2).join(" ")} failed: ${detail}`, {
+        exitCode: res.exitCode,
+        stderr: res.stderr,
+        command: bin,
+        args,
+      });
+    }
+
+    return res.stdout;
+  }
+
+  private parseJson<T>(stdout: string, args: string[]): T {
+    try {
+      return JSON.parse(stdout) as T;
+    } catch (error) {
+      throw new GhAdapterError(
+        `Failed to parse JSON output from gh ${args.slice(0, 2).join(" ")}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        {
+          exitCode: 0,
+          stderr: stdout,
+          command: this.getGhBin(),
+          args,
+        },
+      );
+    }
+  }
+
+  async listIssues(repoSlug: string): Promise<GhIssue[]> {
+    const args = [
+      "issue",
+      "list",
+      "--repo",
+      repoSlug,
+      "--state",
+      "open",
+      "--json",
+      "number,title,state,author,labels,assignees,url,updatedAt",
+    ];
+    const stdout = await this.execGh(args);
+    const items = this.parseJson<RawRecord[]>(stdout, args);
+    return items.map(normalizeIssue);
+  }
+
+  async viewIssue(repoSlug: string, number: number): Promise<GhIssueDetail> {
+    const args = [
+      "issue",
+      "view",
+      String(number),
+      "--repo",
+      repoSlug,
+      "--json",
+      "number,title,state,author,labels,assignees,url,updatedAt,body,comments",
+    ];
+    const stdout = await this.execGh(args);
+    const raw = this.parseJson<RawRecord>(stdout, args);
+    return {
+      ...normalizeIssue(raw),
+      body: typeof raw.body === "string" ? raw.body : "",
+      comments: normalizeComments(raw.comments),
+    };
+  }
+
+  async commentIssue(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
+    const args = ["issue", "comment", String(number), "--repo", repoSlug, "--body", body];
+    const stdout = (await this.execGh(args)).trim();
+    if (stdout.startsWith("{")) {
+      const parsed = this.parseJson<{ url?: string }>(stdout, args);
+      if (parsed.url) return { url: parsed.url };
+    }
+    const urlMatch = /https?:\/\/\S+/.exec(stdout);
+    return {
+      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/issues/${number}`,
+    };
+  }
+
+  async labelIssue(repoSlug: string, number: number, labels: string[]): Promise<{ ok: boolean }> {
+    if (labels.length === 0) return { ok: true };
+    const args = [
+      "issue",
+      "edit",
+      String(number),
+      "--repo",
+      repoSlug,
+      "--add-label",
+      labels.join(","),
+    ];
+    await this.execGh(args);
+    return { ok: true };
+  }
+
+  async assignIssue(
+    repoSlug: string,
+    number: number,
+    assignees: string[],
+  ): Promise<{ ok: boolean }> {
+    if (assignees.length === 0) return { ok: true };
+    const args = [
+      "issue",
+      "edit",
+      String(number),
+      "--repo",
+      repoSlug,
+      "--add-assignee",
+      assignees.join(","),
+    ];
+    await this.execGh(args);
+    return { ok: true };
+  }
+
+  async listPrs(repoSlug: string): Promise<GhPullRequest[]> {
+    const args = [
+      "pr",
+      "list",
+      "--repo",
+      repoSlug,
+      "--state",
+      "open",
+      "--json",
+      "number,title,state,author,headRefName,baseRefName,mergeable,reviewDecision,labels,url,updatedAt",
+    ];
+    const stdout = await this.execGh(args);
+    const items = this.parseJson<RawRecord[]>(stdout, args);
+    return items.map(normalizePr);
+  }
+
+  async viewPr(repoSlug: string, number: number): Promise<GhPullRequestDetail> {
+    const args = [
+      "pr",
+      "view",
+      String(number),
+      "--repo",
+      repoSlug,
+      "--json",
+      "number,title,state,author,headRefName,baseRefName,mergeable,reviewDecision,labels,url,updatedAt,body,comments,statusCheckRollup",
+    ];
+    const stdout = await this.execGh(args);
+    const raw = this.parseJson<RawRecord>(stdout, args);
+    return {
+      ...normalizePr(raw),
+      body: typeof raw.body === "string" ? raw.body : "",
+      comments: normalizeComments(raw.comments),
+      checksPassing: computeChecksPassing(raw),
+    };
+  }
+
+  async commentPr(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
+    const args = ["pr", "comment", String(number), "--repo", repoSlug, "--body", body];
+    const stdout = (await this.execGh(args)).trim();
+    if (stdout.startsWith("{")) {
+      const parsed = this.parseJson<{ url?: string }>(stdout, args);
+      if (parsed.url) return { url: parsed.url };
+    }
+    const urlMatch = /https?:\/\/\S+/.exec(stdout);
+    return {
+      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/pull/${number}`,
+    };
+  }
+
+  async reviewPr(
+    repoSlug: string,
+    number: number,
+    event: GhReviewEvent,
+    body: string,
+  ): Promise<{ ok: boolean }> {
+    const flag =
+      event === "APPROVE"
+        ? "--approve"
+        : event === "REQUEST_CHANGES"
+          ? "--request-changes"
+          : "--comment";
+    const args = ["pr", "review", String(number), "--repo", repoSlug, flag, "--body", body];
+    await this.execGh(args);
+    return { ok: true };
+  }
+
+  async closePr(repoSlug: string, number: number, comment?: string): Promise<{ ok: boolean }> {
+    const args = ["pr", "close", String(number), "--repo", repoSlug];
+    if (comment && comment.trim().length > 0) {
+      args.push("--comment", comment);
+    }
+    await this.execGh(args);
+    return { ok: true };
+  }
+
+  async mergePr(
+    repoSlug: string,
+    number: number,
+    method: GhMergeMethod,
+  ): Promise<{ merged: boolean; message: string }> {
+    const flag = method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge";
+    const args = ["pr", "merge", String(number), "--repo", repoSlug, flag];
+    const stdout = (await this.execGh(args)).trim();
+    if (stdout.startsWith("{")) {
+      const parsed = this.parseJson<{ merged?: boolean; message?: string }>(stdout, args);
+      return {
+        merged: parsed.merged ?? true,
+        message: parsed.message ?? `Merged PR #${number} via ${method}.`,
+      };
+    }
+    return {
+      merged: true,
+      message: stdout || `Merged PR #${number} via ${method}.`,
+    };
+  }
+
+  async createIssue(
+    repoSlug: string,
+    title: string,
+    body: string,
+    labels: string[] = [],
+  ): Promise<{ number: number; url: string }> {
+    const args = ["issue", "create", "--repo", repoSlug, "--title", title, "--body", body];
+    if (labels.length > 0) {
+      args.push("--label", labels.join(","));
+    }
+    const stdout = (await this.execGh(args)).trim();
+    if (stdout.startsWith("{")) {
+      const parsed = this.parseJson<{ number?: number; url?: string }>(stdout, args);
+      return {
+        number: Number(parsed.number ?? 0),
+        url: parsed.url ?? `https://github.com/${repoSlug}/issues/${parsed.number ?? 0}`,
+      };
+    }
+    const numMatch = /\/issues\/(\d+)/.exec(stdout);
+    const number = numMatch?.[1] ? Number.parseInt(numMatch[1], 10) : 0;
+    const urlMatch = /https?:\/\/\S+/.exec(stdout);
+    return {
+      number,
+      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/issues/${number}`,
+    };
+  }
+
+  async createPr(
+    repoSlug: string,
+    title: string,
+    body: string,
+    head: string,
+    base: string,
+  ): Promise<{ number: number; url: string }> {
+    const args = [
+      "pr",
+      "create",
+      "--repo",
+      repoSlug,
+      "--title",
+      title,
+      "--body",
+      body,
+      "--head",
+      head,
+      "--base",
+      base,
+    ];
+    const stdout = (await this.execGh(args)).trim();
+    if (stdout.startsWith("{")) {
+      const parsed = this.parseJson<{ number?: number; url?: string }>(stdout, args);
+      return {
+        number: Number(parsed.number ?? 0),
+        url: parsed.url ?? `https://github.com/${repoSlug}/pull/${parsed.number ?? 0}`,
+      };
+    }
+    const numMatch = /\/pull\/(\d+)/.exec(stdout);
+    const number = numMatch?.[1] ? Number.parseInt(numMatch[1], 10) : 0;
+    const urlMatch = /https?:\/\/\S+/.exec(stdout);
+    return {
+      number,
+      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/pull/${number}`,
+    };
+  }
+}

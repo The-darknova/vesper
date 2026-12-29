@@ -1,0 +1,127 @@
+import type { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import type { HealthResponse } from "../../shared/api.js";
+import type { SchedulerService } from "../engine/scheduler.js";
+import type { TelemetryService } from "../engine/telemetry.js";
+
+export interface OverviewRouteDeps {
+  db: DatabaseSync;
+  scheduler: SchedulerService;
+  telemetry: TelemetryService;
+}
+
+export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
+  const router = new Hono();
+
+  router.get("/health", (c) => {
+    let dbReady = false;
+    try {
+      const row = deps.db.prepare("SELECT 1 AS ok").get() as { ok: number } | undefined;
+      dbReady = row?.ok === 1;
+    } catch {
+      dbReady = false;
+    }
+
+    const payload: HealthResponse = {
+      ok: true,
+      dbReady,
+      schedulerRunning: deps.scheduler.isRunning(),
+      timestamp: new Date().toISOString(),
+    };
+
+    return c.json(payload);
+  });
+
+  router.get("/overview", (c) => {
+    return c.json(deps.telemetry.buildOverviewResponse());
+  });
+
+  router.get("/events/stream", (c) => {
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let writeQueue: Promise<void> = Promise.resolve();
+      let unsubscribe: (() => void) | null = null;
+      let keepAliveTimer: NodeJS.Timeout | null = null;
+      let resolveAbort: (() => void) | null = null;
+
+      const enqueueWrite = (fn: () => Promise<void>): void => {
+        if (closed) return;
+        writeQueue = writeQueue
+          .then(async () => {
+            if (!closed) {
+              await fn();
+            }
+          })
+          .catch(() => {
+            // Ignore write errors once the client stream disconnects.
+          });
+      };
+
+      const cleanup = (): void => {
+        if (closed) return;
+        closed = true;
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = null;
+        }
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        resolveAbort?.();
+      };
+
+      stream.onAbort(cleanup);
+      c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
+
+      unsubscribe = deps.telemetry.subscribe((ev) => {
+        enqueueWrite(() =>
+          stream.writeSSE({
+            event: ev.event,
+            data: JSON.stringify(ev.data),
+          }),
+        );
+      });
+
+      const initialState = {
+        entity: "system",
+        action: "updated",
+        timestamp: new Date().toISOString(),
+      };
+
+      enqueueWrite(async () => {
+        await stream.writeSSE({
+          event: "ping",
+          data: JSON.stringify({ ok: true, timestamp: initialState.timestamp }),
+        });
+        await stream.writeSSE({
+          event: "state_changed",
+          data: JSON.stringify(initialState),
+        });
+      });
+
+      keepAliveTimer = setInterval(() => {
+        enqueueWrite(() =>
+          stream.writeSSE({
+            event: "ping",
+            data: JSON.stringify({ ok: true, timestamp: new Date().toISOString() }),
+          }),
+        );
+      }, 25_000);
+      keepAliveTimer.unref();
+
+      await writeQueue;
+      if (!closed) {
+        await new Promise<void>((resolve) => {
+          resolveAbort = resolve;
+          if (closed || c.req.raw.signal.aborted) {
+            cleanup();
+          }
+        });
+      }
+    });
+  });
+
+  return router;
+}

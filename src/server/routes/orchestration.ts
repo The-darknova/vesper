@@ -1,0 +1,313 @@
+import { Hono } from "hono";
+import type {
+  CreateRoutineRequest,
+  TriggerCheckerRunRequest,
+  UpdateBotRequest,
+  UpdateRoutineRequest,
+} from "../../shared/api.js";
+import type { CliProvider, RoutineCategoryFilter } from "../../shared/types.js";
+import { validateCronExpression, validateCustomCommand } from "../../shared/validation.js";
+import type { DbRepositories } from "../db/repositories.js";
+import { CheckerConflictError, type CheckerEngine } from "../engine/checker.js";
+import { computeNextRunAt } from "../engine/scheduler.js";
+import type { TelemetryService } from "../engine/telemetry.js";
+
+const VALID_CLI_PROVIDERS = new Set<CliProvider>(["claude", "codex", "agy", "opencode", "custom"]);
+const VALID_CATEGORY_FILTERS = new Set<RoutineCategoryFilter>([
+  "all",
+  "maintainer",
+  "collaborator",
+  "contributor",
+]);
+
+export interface OrchestrationRouteDeps {
+  repos: DbRepositories;
+  checker: CheckerEngine;
+  telemetry: TelemetryService;
+}
+
+export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
+  const router = new Hono();
+
+  router.get("/bots", (c) => {
+    return c.json(deps.repos.bots.list());
+  });
+
+  router.patch("/bots/:id", async (c) => {
+    const id = c.req.param("id");
+    const existing = deps.repos.bots.getById(id);
+    if (!existing) {
+      return c.json({ error: `Agent bot not found: ${id}` }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+
+    const body = rawBody as Partial<UpdateBotRequest>;
+
+    if (
+      body.cliProvider !== undefined &&
+      (typeof body.cliProvider !== "string" || !VALID_CLI_PROVIDERS.has(body.cliProvider))
+    ) {
+      return c.json({ error: "Invalid cliProvider." }, 400);
+    }
+
+    if (body.model !== undefined && typeof body.model !== "string") {
+      return c.json({ error: "model must be a string." }, 400);
+    }
+
+    let validatedCustomCommand: string | null | undefined;
+    if (body.customCommand !== undefined) {
+      if (body.customCommand !== null && typeof body.customCommand !== "string") {
+        return c.json({ error: "customCommand must be a string or null." }, 400);
+      }
+      const cmdValidation = validateCustomCommand(body.customCommand);
+      if (!cmdValidation.ok) {
+        return c.json({ error: cmdValidation.error }, 400);
+      }
+      validatedCustomCommand = cmdValidation.value;
+    }
+
+    const updated = deps.repos.bots.updateConfig(id, {
+      cliProvider: body.cliProvider,
+      model: body.model,
+      customCommand: validatedCustomCommand,
+    });
+
+    if (!updated) {
+      return c.json({ error: `Agent bot not found: ${id}` }, 404);
+    }
+
+    deps.telemetry.emitActivity({
+      botId: updated.id,
+      eventType: "bot_updated",
+      status: "info",
+      message: `Updated ${updated.name} configuration (${updated.cliProvider}${updated.model ? ` / ${updated.model}` : ""}).`,
+    });
+    deps.telemetry.emitStateChanged("bot", "updated", updated.id);
+
+    return c.json(updated);
+  });
+
+  router.get("/routines", (c) => {
+    return c.json(deps.repos.routines.list());
+  });
+
+  router.post("/routines", async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+
+    const body = rawBody as Partial<CreateRoutineRequest>;
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      return c.json({ error: "Routine name is required." }, 400);
+    }
+
+    if (typeof body.cronExpression !== "string") {
+      return c.json({ error: "cronExpression is required." }, 400);
+    }
+
+    const cronValidation = validateCronExpression(body.cronExpression);
+    if (!cronValidation.ok) {
+      return c.json({ error: cronValidation.error }, 400);
+    }
+
+    if (
+      typeof body.categoryFilter !== "string" ||
+      !VALID_CATEGORY_FILTERS.has(body.categoryFilter)
+    ) {
+      return c.json({ error: "Invalid categoryFilter." }, 400);
+    }
+
+    if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+      return c.json({ error: "enabled must be a boolean." }, 400);
+    }
+
+    const trimmedCron = body.cronExpression.trim();
+    const enabled = body.enabled ?? true;
+    const nextRunAt = enabled ? computeNextRunAt(trimmedCron) : null;
+
+    const created = deps.repos.routines.create({
+      name: body.name.trim(),
+      cronExpression: trimmedCron,
+      categoryFilter: body.categoryFilter,
+      enabled,
+      nextRunAt,
+    });
+
+    deps.telemetry.emitActivity({
+      eventType: "routine_created",
+      status: "info",
+      message: `Created scheduled routine "${created.name}" (${created.cronExpression}).`,
+      metadata: { routineId: created.id, categoryFilter: created.categoryFilter },
+    });
+    deps.telemetry.emitStateChanged("routine", "created", created.id);
+
+    return c.json(created, 201);
+  });
+
+  router.patch("/routines/:id", async (c) => {
+    const id = c.req.param("id");
+    const existing = deps.repos.routines.getById(id);
+    if (!existing) {
+      return c.json({ error: `Scheduled routine not found: ${id}` }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+
+    const body = rawBody as Partial<UpdateRoutineRequest>;
+
+    if (body.name !== undefined && (typeof body.name !== "string" || !body.name.trim())) {
+      return c.json({ error: "Routine name cannot be empty." }, 400);
+    }
+
+    if (
+      body.categoryFilter !== undefined &&
+      (typeof body.categoryFilter !== "string" || !VALID_CATEGORY_FILTERS.has(body.categoryFilter))
+    ) {
+      return c.json({ error: "Invalid categoryFilter." }, 400);
+    }
+
+    if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+      return c.json({ error: "enabled must be a boolean." }, 400);
+    }
+
+    let nextCron: string | undefined;
+    let nextRunAt: string | null | undefined;
+    if (body.cronExpression !== undefined) {
+      if (typeof body.cronExpression !== "string") {
+        return c.json({ error: "cronExpression must be a string." }, 400);
+      }
+      const cronValidation = validateCronExpression(body.cronExpression);
+      if (!cronValidation.ok) {
+        return c.json({ error: cronValidation.error }, 400);
+      }
+      nextCron = body.cronExpression.trim();
+      const willBeEnabled = body.enabled ?? existing.enabled;
+      nextRunAt = willBeEnabled ? computeNextRunAt(nextCron) : null;
+    } else if (body.enabled === true && !existing.nextRunAt) {
+      nextRunAt = computeNextRunAt(existing.cronExpression);
+    } else if (body.enabled === false) {
+      nextRunAt = null;
+    }
+
+    const updated = deps.repos.routines.update(id, {
+      name: body.name?.trim(),
+      cronExpression: nextCron,
+      categoryFilter: body.categoryFilter,
+      enabled: body.enabled,
+      nextRunAt,
+    });
+
+    if (!updated) {
+      return c.json({ error: `Scheduled routine not found: ${id}` }, 404);
+    }
+
+    deps.telemetry.emitStateChanged("routine", "updated", updated.id);
+    return c.json(updated);
+  });
+
+  router.delete("/routines/:id", (c) => {
+    const id = c.req.param("id");
+    const deleted = deps.repos.routines.delete(id);
+    if (!deleted) {
+      return c.json({ error: `Scheduled routine not found: ${id}` }, 404);
+    }
+
+    deps.telemetry.emitActivity({
+      eventType: "routine_deleted",
+      status: "info",
+      message: `Deleted scheduled routine ${id}.`,
+      metadata: { routineId: id },
+    });
+    deps.telemetry.emitStateChanged("routine", "deleted", id);
+
+    return c.json({ deleted: true });
+  });
+
+  router.get("/checker/runs", (c) => {
+    return c.json(deps.repos.checkerRuns.list());
+  });
+
+  router.post("/checker/run", async (c) => {
+    let body: TriggerCheckerRunRequest = {};
+    const contentLength = c.req.header("content-length");
+    if (contentLength !== "0") {
+      const rawText = await c.req.text();
+      if (rawText.trim().length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(rawText);
+          if (!parsed || typeof parsed !== "object") {
+            return c.json({ error: "Request body must be a JSON object." }, 400);
+          }
+          body = parsed as TriggerCheckerRunRequest;
+        } catch {
+          return c.json({ error: "Invalid JSON request body." }, 400);
+        }
+      }
+    }
+
+    if (
+      body.categoryFilter !== undefined &&
+      (typeof body.categoryFilter !== "string" || !VALID_CATEGORY_FILTERS.has(body.categoryFilter))
+    ) {
+      return c.json({ error: "Invalid categoryFilter." }, 400);
+    }
+
+    let effectiveCategoryFilter = body.categoryFilter;
+    let routineId: string | null = null;
+    if (body.routineId !== undefined) {
+      if (typeof body.routineId !== "string" || !body.routineId.trim()) {
+        return c.json({ error: "Invalid routineId." }, 400);
+      }
+      const routine = deps.repos.routines.getById(body.routineId);
+      if (!routine) {
+        return c.json({ error: `Scheduled routine not found: ${body.routineId}` }, 404);
+      }
+      routineId = routine.id;
+      if (!effectiveCategoryFilter) {
+        effectiveCategoryFilter = routine.categoryFilter;
+      }
+    }
+
+    try {
+      const run = await deps.checker.run({
+        routineId,
+        triggerType: "manual",
+        categoryFilter: effectiveCategoryFilter ?? "all",
+      });
+      return c.json(run, 201);
+    } catch (error) {
+      if (error instanceof CheckerConflictError) {
+        return c.json({ error: error.message, code: "CHECKER_CONFLICT" }, 409);
+      }
+      throw error;
+    }
+  });
+
+  return router;
+}

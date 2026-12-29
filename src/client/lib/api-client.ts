@@ -1,0 +1,192 @@
+import type {
+  ApiErrorResponse,
+  CreateRepoRequest,
+  CreateRoutineRequest,
+  DeleteRepoResponse,
+  HealthResponse,
+  ListTasksQuery,
+  OverviewResponse,
+  RejectTaskRequest,
+  ReplanTaskRequest,
+  TriggerCheckerRunRequest,
+  UpdateBotRequest,
+  UpdateRepoRequest,
+  UpdateRoutineRequest,
+} from "../../shared/api.js";
+import type {
+  AgentBot,
+  CheckerRun,
+  KanbanTask,
+  Repository,
+  ScheduledRoutine,
+} from "../../shared/types.js";
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(path, {
+    ...init,
+    headers,
+  });
+
+  const rawText = await response.text();
+  let parsed: unknown = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!response.ok) {
+    const errPayload = parsed as Partial<ApiErrorResponse> | null;
+    const message =
+      errPayload && typeof errPayload.error === "string" && errPayload.error.length > 0
+        ? errPayload.error
+        : rawText || `Request failed with status ${response.status}`;
+    throw new ApiClientError(message, response.status, errPayload?.code);
+  }
+
+  return parsed as T;
+}
+
+export const apiClient = {
+  getHealth(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>("/api/health");
+  },
+
+  getOverview(): Promise<OverviewResponse> {
+    return requestJson<OverviewResponse>("/api/overview");
+  },
+
+  listRepos(): Promise<Repository[]> {
+    return requestJson<Repository[]>("/api/repos");
+  },
+
+  createRepo(payload: CreateRepoRequest): Promise<Repository> {
+    return requestJson<Repository>("/api/repos", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateRepo(id: string, payload: UpdateRepoRequest): Promise<Repository> {
+    return requestJson<Repository>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteRepo(id: string): Promise<DeleteRepoResponse> {
+    return requestJson<DeleteRepoResponse>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
+  inspectRepoGuidelines(id: string): Promise<Repository> {
+    return requestJson<Repository>(`/api/repos/${encodeURIComponent(id)}/inspect-guidelines`, {
+      method: "POST",
+    });
+  },
+
+  listBots(): Promise<AgentBot[]> {
+    return requestJson<AgentBot[]>("/api/bots");
+  },
+
+  updateBot(id: string, payload: UpdateBotRequest): Promise<AgentBot> {
+    return requestJson<AgentBot>(`/api/bots/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listRoutines(): Promise<ScheduledRoutine[]> {
+    return requestJson<ScheduledRoutine[]>("/api/routines");
+  },
+
+  createRoutine(payload: CreateRoutineRequest): Promise<ScheduledRoutine> {
+    return requestJson<ScheduledRoutine>("/api/routines", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateRoutine(id: string, payload: UpdateRoutineRequest): Promise<ScheduledRoutine> {
+    return requestJson<ScheduledRoutine>(`/api/routines/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteRoutine(id: string): Promise<{ deleted: boolean }> {
+    return requestJson<{ deleted: boolean }>(`/api/routines/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
+  listCheckerRuns(): Promise<CheckerRun[]> {
+    return requestJson<CheckerRun[]>("/api/checker/runs");
+  },
+
+  triggerCheckerRun(payload: TriggerCheckerRunRequest = {}): Promise<CheckerRun> {
+    return requestJson<CheckerRun>("/api/checker/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listTasks(query: ListTasksQuery = {}): Promise<KanbanTask[]> {
+    const params = new URLSearchParams();
+    if (query.status) params.set("status", query.status);
+    if (query.repoId) params.set("repoId", query.repoId);
+    if (query.category) params.set("category", query.category);
+    const qs = params.toString();
+    return requestJson<KanbanTask[]>(qs ? `/api/tasks?${qs}` : "/api/tasks");
+  },
+
+  getTask(id: string): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}`);
+  },
+
+  replanTask(id: string, payload: ReplanTaskRequest): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/replan`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  approveTask(id: string): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+    });
+  },
+
+  approveFinalTask(id: string): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/approve-final`, {
+      method: "POST",
+    });
+  },
+
+  rejectTask(id: string, payload: RejectTaskRequest = {}): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+};

@@ -224,6 +224,7 @@ export interface KanbanTask {
   auditorResult: AuditorValidationResult | null;
   blockingReasons: string[];
   comments: TaskComment[];
+  publishedUrl?: string | null;
   revision: number;
   createdAt: string;
   updatedAt: string;

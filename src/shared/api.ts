@@ -18,6 +18,37 @@ export interface HealthResponse {
   timestamp: string;
 }
 
+export interface DiagnosticToolStatus {
+  name: string;
+  bin: string;
+  available: boolean;
+  detail: string;
+  provider?: CliProvider;
+}
+
+export interface DiagnosticsResponse {
+  git: DiagnosticToolStatus;
+  gh: DiagnosticToolStatus;
+  ghAuth: DiagnosticToolStatus;
+  providers: DiagnosticToolStatus[];
+  reposDir: string;
+  dbPath: string;
+  timestamp: string;
+}
+
+export interface UpdateTaskDraftRequest {
+  title?: string;
+  body?: string;
+  commitMessage?: string;
+  headBranch?: string;
+  baseBranch?: string;
+  mergeMethod?: "merge" | "squash" | "rebase";
+  reviewEvent?: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+  labels?: string[];
+  assignees?: string[];
+  closeAfterComment?: boolean;
+}
+
 export interface OverviewKpis {
   activeBotsCount: number;
   idleBotsCount: number;

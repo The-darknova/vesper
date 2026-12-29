@@ -351,6 +351,51 @@ export class NodeGitAdapter implements GitAdapter {
     };
   }
 
+  async pushBranchToRemote(
+    repoPath: string,
+    remoteName: string,
+    remoteUrl: string,
+    branchName: string,
+  ): Promise<{ pushed: boolean; message: string }> {
+    const branchCheck = validateBranchName(branchName);
+    if (!branchCheck.ok) {
+      return { pushed: false, message: branchCheck.error };
+    }
+    const safeRemote = remoteName.trim();
+    if (!/^[A-Za-z0-9._-]+$/.test(safeRemote)) {
+      return { pushed: false, message: `Invalid remote name: '${remoteName}'.` };
+    }
+    if (remoteUrl.trim().startsWith("-")) {
+      return { pushed: false, message: `Invalid remote URL: '${remoteUrl}'.` };
+    }
+
+    const existsRes = await this.runGit(["remote", "get-url", safeRemote], repoPath);
+    if (existsRes.exitCode === 0) {
+      await this.runGit(["remote", "set-url", safeRemote, remoteUrl], repoPath);
+    } else {
+      const addRes = await this.runGit(["remote", "add", safeRemote, remoteUrl], repoPath);
+      if (addRes.exitCode !== 0) {
+        return {
+          pushed: false,
+          message: `Failed to add remote '${safeRemote}': ${addRes.stderr.trim()}`,
+        };
+      }
+    }
+
+    const pushRes = await this.runGit(["push", "-u", safeRemote, branchCheck.value], repoPath);
+    if (pushRes.exitCode !== 0) {
+      return {
+        pushed: false,
+        message: `git push to ${safeRemote}/${branchCheck.value} failed: ${pushRes.stderr.trim()}`,
+      };
+    }
+
+    return {
+      pushed: true,
+      message: `Pushed ${branchCheck.value} to ${safeRemote}.`,
+    };
+  }
+
   private async resolveRef(repoPath: string, ref: string): Promise<string> {
     const localCheck = await this.runGit(["rev-parse", "--verify", "--quiet", ref], repoPath);
     if (localCheck.exitCode === 0) {

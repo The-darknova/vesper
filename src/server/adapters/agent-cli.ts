@@ -66,27 +66,64 @@ function extractBalancedJsonObjects(text: string): string[] {
   return candidates;
 }
 
-export function extractStructuredJson(stdout: string): Record<string, unknown> | null {
+const DOMAIN_JSON_KEYS = new Set([
+  "summary",
+  "passed",
+  "draftPayload",
+  "title",
+  "proposedAction",
+  "orchestratorReply",
+  "provider",
+]);
+
+const ENVELOPE_TEXT_KEYS = ["result", "response", "output", "text", "content"] as const;
+
+function unwrapCliEnvelope(obj: Record<string, unknown>, depth: number): Record<string, unknown> {
+  if (depth >= 2) return obj;
+  if (Object.keys(obj).some((key) => DOMAIN_JSON_KEYS.has(key))) {
+    return obj;
+  }
+  for (const key of ENVELOPE_TEXT_KEYS) {
+    const inner = obj[key];
+    if (typeof inner === "string" && inner.trim().length > 0) {
+      const extracted = extractStructuredJsonInternal(inner, depth + 1);
+      if (extracted) {
+        return extracted;
+      }
+      return { summary: inner.trim() };
+    }
+  }
+  return obj;
+}
+
+function extractStructuredJsonInternal(
+  stdout: string,
+  depth: number,
+): Record<string, unknown> | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
 
   const direct = tryParseJsonObject(trimmed);
-  if (direct) return direct;
+  if (direct) return unwrapCliEnvelope(direct, depth);
 
   const fencedMatches = trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi);
   for (const match of fencedMatches) {
     const inner = match[1]?.trim();
     if (!inner) continue;
     const parsed = tryParseJsonObject(inner);
-    if (parsed) return parsed;
+    if (parsed) return unwrapCliEnvelope(parsed, depth);
   }
 
   for (const candidate of extractBalancedJsonObjects(trimmed)) {
     const parsed = tryParseJsonObject(candidate);
-    if (parsed) return parsed;
+    if (parsed) return unwrapCliEnvelope(parsed, depth);
   }
 
   return null;
+}
+
+export function extractStructuredJson(stdout: string): Record<string, unknown> | null {
+  return extractStructuredJsonInternal(stdout, 0);
 }
 
 function buildProviderCommand(

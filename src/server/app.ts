@@ -13,12 +13,16 @@ import type {
 import { NodeAgentCliRunner } from "./adapters/agent-cli.js";
 import { NodeGhAdapter } from "./adapters/gh.js";
 import { NodeGitAdapter } from "./adapters/git.js";
+import { resolveDbPath } from "./config/env.js";
 import { resolveReposDir } from "./config/repos-dir.js";
 import { initializeDatabase, type RecoveryReport } from "./db/client.js";
 import { createRepositories, type DbRepositories } from "./db/repositories.js";
 import { CheckerEngine } from "./engine/checker.js";
+import { ExecutionJobRegistry } from "./engine/jobs.js";
+import { DesktopNotifier } from "./engine/notifier.js";
 import { OrchestratorEngine } from "./engine/orchestrator.js";
 import { ExecutionPipeline } from "./engine/pipeline.js";
+import { RepoLockManager } from "./engine/repo-lock.js";
 import { SchedulerService } from "./engine/scheduler.js";
 import { TelemetryService } from "./engine/telemetry.js";
 import { DefaultCategoryPolicyEngine } from "./policy/category-rules.js";
@@ -59,20 +63,46 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const telemetry = new TelemetryService(db, repos);
 
   const reposDir = resolveReposDir(options.reposDir ?? options.workspacesDir);
+  const dbPath = resolveDbPath(options.dbPath);
   fs.mkdirSync(reposDir, { recursive: true });
   const git = options.git ?? new NodeGitAdapter({ workspacesDir: reposDir });
   const gh = options.gh ?? new NodeGhAdapter();
   const agentCli = options.agentCli ?? new NodeAgentCliRunner();
   const policy = options.policy ?? new DefaultCategoryPolicyEngine();
+  const repoLocks = new RepoLockManager();
+  const jobs = new ExecutionJobRegistry();
+  const notifier = new DesktopNotifier(telemetry);
+  notifier.start();
 
   const orchestrator = new OrchestratorEngine(repos, agentCli, policy, telemetry);
-  const checker = new CheckerEngine(repos, git, gh, agentCli, policy, orchestrator, telemetry);
-  const pipeline = new ExecutionPipeline(repos, git, gh, agentCli, policy, telemetry, reposDir);
+  const checker = new CheckerEngine(
+    repos,
+    git,
+    gh,
+    agentCli,
+    policy,
+    orchestrator,
+    telemetry,
+    repoLocks,
+    jobs,
+  );
+  const pipeline = new ExecutionPipeline(
+    repos,
+    git,
+    gh,
+    agentCli,
+    policy,
+    telemetry,
+    reposDir,
+    repoLocks,
+    jobs,
+  );
   const scheduler = new SchedulerService(
     repos,
     checker,
     telemetry,
     options.schedulerPollIntervalMs ?? 1_000,
+    db,
   );
 
   if (options.startScheduler) {
@@ -80,6 +110,47 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   }
 
   const app = new Hono();
+
+  const allowedHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  const configuredHost = process.env.VESPER_HOST?.trim().toLowerCase();
+  if (configuredHost) allowedHosts.add(configuredHost);
+
+  const isAllowedHostname = (rawHost: string): boolean => {
+    const trimmed = rawHost.trim().toLowerCase();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("[")) {
+      const endBracket = trimmed.indexOf("]");
+      const ipv6 = endBracket >= 0 ? trimmed.slice(0, endBracket + 1) : trimmed;
+      return allowedHosts.has(ipv6);
+    }
+    const hostname = trimmed.split(":")[0] ?? "";
+    return allowedHosts.has(hostname);
+  };
+
+  app.use("/api/*", async (c, next) => {
+    const hostHeader = c.req.header("host");
+    if (hostHeader && !isAllowedHostname(hostHeader)) {
+      return c.json({ error: "Forbidden host header.", code: "HOST_FORBIDDEN" }, 403);
+    }
+    const method = c.req.method.toUpperCase();
+    if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
+      const originHeader = c.req.header("origin");
+      if (originHeader) {
+        try {
+          const originHost = new URL(originHeader).hostname.toLowerCase();
+          if (!allowedHosts.has(originHost)) {
+            return c.json(
+              { error: "Forbidden cross-origin request.", code: "ORIGIN_FORBIDDEN" },
+              403,
+            );
+          }
+        } catch {
+          return c.json({ error: "Invalid origin header.", code: "ORIGIN_FORBIDDEN" }, 403);
+        }
+      }
+    }
+    return next();
+  });
 
   app.use("*", async (c, next) => {
     await next();
@@ -100,7 +171,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json({ error: message }, 500);
   });
 
-  app.route("/api", createOverviewRoutes({ db, scheduler, telemetry, reposDir }));
+  app.route("/api", createOverviewRoutes({ db, repos, scheduler, telemetry, reposDir, dbPath }));
   app.route(
     "/api",
     createFleetRoutes({
@@ -142,6 +213,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const close = (): void => {
     if (closed) return;
     closed = true;
+    notifier.stop();
     scheduler.stop();
     db.close();
   };

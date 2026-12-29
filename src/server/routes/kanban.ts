@@ -1,5 +1,9 @@
 import { Hono } from "hono";
-import type { RejectTaskRequest, ReplanTaskRequest } from "../../shared/api.js";
+import type {
+  RejectTaskRequest,
+  ReplanTaskRequest,
+  UpdateTaskDraftRequest,
+} from "../../shared/api.js";
 import type { RepoCategory, TaskStatus } from "../../shared/types.js";
 import type { DbRepositories } from "../db/repositories.js";
 import {
@@ -100,7 +104,52 @@ export function createKanbanRoutes(deps: KanbanRouteDeps): Hono {
   router.post("/tasks/:id/approve", async (c) => {
     const id = c.req.param("id");
     try {
+      if (c.req.query("async") === "true") {
+        const dispatched = deps.pipeline.startApproveAsync(id);
+        return c.json(dispatched, 202);
+      }
       const updated = await deps.pipeline.approveAndExecute(id);
+      return c.json(updated);
+    } catch (error) {
+      if (error instanceof TaskNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      if (error instanceof InvalidTaskTransitionError) {
+        return c.json({ error: error.message, code: "INVALID_TRANSITION" }, 409);
+      }
+      throw error;
+    }
+  });
+
+  router.post("/tasks/:id/cancel", (c) => {
+    const id = c.req.param("id");
+    try {
+      const updated = deps.pipeline.cancelTask(id);
+      return c.json(updated);
+    } catch (error) {
+      if (error instanceof TaskNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      if (error instanceof InvalidTaskTransitionError) {
+        return c.json({ error: error.message, code: "INVALID_TRANSITION" }, 409);
+      }
+      throw error;
+    }
+  });
+
+  router.patch("/tasks/:id/draft", async (c) => {
+    const id = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+    try {
+      const updated = deps.pipeline.updateDraftPayload(id, rawBody as UpdateTaskDraftRequest);
       return c.json(updated);
     } catch (error) {
       if (error instanceof TaskNotFoundError) {

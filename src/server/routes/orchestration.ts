@@ -345,12 +345,34 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
     }
 
     try {
-      const run = await deps.checker.run({
+      const isAsync = c.req.query("async") === "true";
+      const runOptions = {
         routineId,
-        triggerType: "manual",
+        triggerType: "manual" as const,
         categoryFilter: effectiveCategoryFilter ?? "all",
-      });
+      };
+      if (isAsync) {
+        const run = deps.checker.startAsync(runOptions);
+        return c.json(run, 202);
+      }
+      const run = await deps.checker.run(runOptions);
       return c.json(run, 201);
+    } catch (error) {
+      if (error instanceof CheckerConflictError) {
+        return c.json({ error: error.message, code: "CHECKER_CONFLICT" }, 409);
+      }
+      throw error;
+    }
+  });
+
+  router.post("/checker/runs/:id/cancel", (c) => {
+    const id = c.req.param("id");
+    try {
+      const cancelled = deps.checker.cancelRun(id);
+      if (!cancelled) {
+        return c.json({ error: `Checker run not found: ${id}` }, 404);
+      }
+      return c.json(cancelled);
     } catch (error) {
       if (error instanceof CheckerConflictError) {
         return c.json({ error: error.message, code: "CHECKER_CONFLICT" }, 409);

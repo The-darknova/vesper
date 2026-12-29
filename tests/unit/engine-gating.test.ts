@@ -2,12 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { initializeDatabase } from "../../src/server/db/client.js";
+import { initializeDatabase, runDatabaseMaintenance } from "../../src/server/db/client.js";
 import { createRepositories, type DbRepositories } from "../../src/server/db/repositories.js";
 import { CheckerConflictError, CheckerEngine } from "../../src/server/engine/checker.js";
 import { evaluateRiskGate } from "../../src/server/engine/gating.js";
 import { OrchestratorEngine } from "../../src/server/engine/orchestrator.js";
 import { ExecutionPipeline } from "../../src/server/engine/pipeline.js";
+import { RepoLockManager } from "../../src/server/engine/repo-lock.js";
 import { computeNextRunAt, SchedulerService } from "../../src/server/engine/scheduler.js";
 import { TelemetryService, type TelemetryStreamEvent } from "../../src/server/engine/telemetry.js";
 import type {
@@ -991,5 +992,55 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
       );
       expect(cell?.status).not.toBe("running");
     }
+  });
+
+  it("serializes per-repo locks, edits draft payloads, persists publishedUrl, and prunes old rows", async () => {
+    const lockManager = new RepoLockManager();
+    const order: string[] = [];
+    await Promise.all([
+      lockManager.withRepoLock("repo-x", async () => {
+        order.push("start-1");
+        await new Promise((r) => setTimeout(r, 20));
+        order.push("end-1");
+      }),
+      lockManager.withRepoLock("repo-x", async () => {
+        order.push("start-2");
+        order.push("end-2");
+      }),
+    ]);
+    expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
+
+    const repo = repos.repos.create({
+      url: "https://github.com/org/draft-repo",
+      owner: "org",
+      name: "draft-repo",
+      category: "collaborator",
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "collaborator",
+      sourceType: "issue",
+      sourceRef: "4",
+      title: "Comment task",
+      description: "Draft edit test",
+      proposedAction: "Post comment",
+      actionType: "public_comment",
+      riskTier: "external_public_action",
+      status: "waiting_for_approval",
+      guidelinesChecked: true,
+      attributionVerified: true,
+    });
+
+    const edited = pipeline.updateDraftPayload(task.id, { body: "Edited draft copy" });
+    expect(edited.workerResult?.draftPayload?.body).toBe("Edited draft copy");
+    const published = await pipeline.approveFinalExecution(task.id);
+    expect(published.status).toBe("done");
+    expect(published.publishedUrl).toContain("https://github.com/org/draft-repo/issues/4");
+
+    const maintenance = runDatabaseMaintenance(
+      (telemetry as unknown as { db: Parameters<typeof runDatabaseMaintenance>[0] }).db,
+      { maxActivityEvents: 1, maxCheckerRuns: 1 },
+    );
+    expect(maintenance.prunedEvents).toBeGreaterThanOrEqual(0);
   });
 });

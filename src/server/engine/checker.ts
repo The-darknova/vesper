@@ -19,7 +19,9 @@ import type {
   SubAgentReport,
 } from "../../shared/types.js";
 import type { DbRepositories } from "../db/repositories.js";
+import { ExecutionJobRegistry } from "./jobs.js";
 import type { OrchestratorEngine } from "./orchestrator.js";
+import { RepoLockManager } from "./repo-lock.js";
 import type { TelemetryService } from "./telemetry.js";
 
 export class CheckerConflictError extends Error {
@@ -47,6 +49,9 @@ function defaultSubAgentRoleForCategory(category: RepoCategory): BotRole {
 }
 
 export class CheckerEngine {
+  private readonly repoLocks: RepoLockManager;
+  private readonly jobs: ExecutionJobRegistry;
+
   constructor(
     private readonly repos: DbRepositories,
     private readonly git: GitAdapter,
@@ -55,13 +60,14 @@ export class CheckerEngine {
     private readonly policy: CategoryPolicyEngine,
     private readonly orchestrator: OrchestratorEngine,
     private readonly telemetry: TelemetryService,
-  ) {}
+    repoLocks?: RepoLockManager,
+    jobs?: ExecutionJobRegistry,
+  ) {
+    this.repoLocks = repoLocks ?? new RepoLockManager();
+    this.jobs = jobs ?? new ExecutionJobRegistry();
+  }
 
-  async run(options: RunCheckerOptions = {}): Promise<CheckerRun> {
-    if (this.repos.checkerRuns.hasRunningCheckerRun()) {
-      throw new CheckerConflictError();
-    }
-
+  private prepareRun(options: RunCheckerOptions = {}) {
     const triggerType: CheckerTriggerType = options.triggerType ?? "manual";
     const categoryFilter: RoutineCategoryFilter = options.categoryFilter ?? "all";
     const routineId = options.routineId ?? null;
@@ -102,6 +108,63 @@ export class CheckerEngine {
 
     this.repos.checkerRuns.update(run.id, { queueSnapshot });
     this.telemetry.emitStateChanged("checker_run", "created", run.id);
+    this.jobs.register(`checker:${run.id}`);
+
+    return {
+      run: this.repos.checkerRuns.getById(run.id) ?? run,
+      targetRepos,
+      queueSnapshot,
+      checkerBot,
+      triggerType,
+      categoryFilter,
+      routineId,
+    };
+  }
+
+  async run(options: RunCheckerOptions = {}): Promise<CheckerRun> {
+    const ctx = this.prepareRun(options);
+    return this.executePreparedRun(ctx);
+  }
+
+  startAsync(options: RunCheckerOptions = {}): CheckerRun {
+    const ctx = this.prepareRun(options);
+    void this.executePreparedRun(ctx);
+    return ctx.run;
+  }
+
+  cancelRun(runId: string): CheckerRun | null {
+    const existing = this.repos.checkerRuns.getById(runId);
+    if (!existing) return null;
+    if (existing.status !== "running" && existing.status !== "queued") {
+      throw new CheckerConflictError(`Checker run ${runId} is not active.`);
+    }
+    this.jobs.cancel(`checker:${runId}`);
+    const checkerBot = this.repos.bots.getByRole("checker");
+    if (checkerBot) {
+      this.repos.bots.setIdle(checkerBot.id);
+      this.telemetry.emitStateChanged("bot", "updated", checkerBot.id);
+    }
+    const updated = this.repos.checkerRuns.update(runId, {
+      status: "failed",
+      summary: "Cancelled by user.",
+      finishedAt: new Date().toISOString(),
+    });
+    this.telemetry.emitActivity({
+      botId: checkerBot?.id ?? null,
+      eventType: "checker_cancelled",
+      status: "warning",
+      message: `Cancelled checker run ${runId}.`,
+      metadata: { runId },
+    });
+    this.telemetry.emitStateChanged("checker_run", "updated", runId);
+    return updated;
+  }
+
+  private async executePreparedRun(
+    ctx: ReturnType<CheckerEngine["prepareRun"]>,
+  ): Promise<CheckerRun> {
+    const { run, targetRepos, queueSnapshot, checkerBot, triggerType, categoryFilter, routineId } =
+      ctx;
 
     if (checkerBot) {
       this.repos.bots.setRunning(
@@ -125,6 +188,9 @@ export class CheckerEngine {
 
     try {
       for (let i = 0; i < targetRepos.length; i += 1) {
+        if (this.jobs.isCancelled(`checker:${run.id}`)) {
+          return this.repos.checkerRuns.getById(run.id) ?? run;
+        }
         const repo = targetRepos[i];
         const queueItem = queueSnapshot[i];
         if (!repo || !queueItem) continue;
@@ -147,7 +213,9 @@ export class CheckerEngine {
 
         const repoScanStart = Date.now();
         try {
-          const repoReports = await this.inspectSingleRepo(repo, queueItem, subBot ?? checkerBot);
+          const repoReports = await this.repoLocks.withRepoLock(repo.id, () =>
+            this.inspectSingleRepo(repo, queueItem, subBot ?? checkerBot),
+          );
           allReports.push(...repoReports);
           queueItem.status = "completed";
           queueItem.summary = `Inspected ${queueItem.inspectedIssues} issue(s), ${queueItem.inspectedPrs} PR(s); generated ${repoReports.length} report(s).`;
@@ -187,6 +255,10 @@ export class CheckerEngine {
           }
           this.repos.checkerRuns.update(run.id, { queueSnapshot });
         }
+      }
+
+      if (this.jobs.isCancelled(`checker:${run.id}`)) {
+        return this.repos.checkerRuns.getById(run.id) ?? run;
       }
 
       const createdTasks = this.orchestrator.formulateProposalsFromReports(run.id, allReports);
@@ -238,6 +310,7 @@ export class CheckerEngine {
 
       return failedRun ?? run;
     } finally {
+      this.jobs.clear(`checker:${run.id}`);
       if (checkerBot) {
         this.repos.bots.setIdle(checkerBot.id);
         this.telemetry.emitStateChanged("bot", "updated", checkerBot.id);

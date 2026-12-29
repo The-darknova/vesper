@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS kanban_tasks (
   auditor_result_json TEXT,
   blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
   comments_json TEXT NOT NULL DEFAULT '[]',
+  published_url TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL

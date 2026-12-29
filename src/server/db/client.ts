@@ -33,6 +33,70 @@ export function openDatabase(dbPath?: string): DatabaseSync {
 
 export function initializeSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_SQL);
+  const taskCols = db.prepare("PRAGMA table_info(kanban_tasks)").all() as Array<{ name: string }>;
+  if (!taskCols.some((col) => col.name === "published_url")) {
+    db.exec("ALTER TABLE kanban_tasks ADD COLUMN published_url TEXT;");
+  }
+}
+
+export interface MaintenanceOptions {
+  retentionDays?: number;
+  maxActivityEvents?: number;
+  maxCheckerRuns?: number;
+}
+
+export interface MaintenanceReport {
+  prunedEvents: number;
+  prunedRuns: number;
+}
+
+/**
+ * Prunes aged telemetry and checker history and runs a passive WAL checkpoint.
+ */
+export function runDatabaseMaintenance(
+  db: DatabaseSync,
+  options: MaintenanceOptions = {},
+): MaintenanceReport {
+  const retentionDays = options.retentionDays ?? 30;
+  const maxActivityEvents = options.maxActivityEvents ?? 10_000;
+  const maxCheckerRuns = options.maxCheckerRuns ?? 500;
+  const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+
+  const prunedOldEvents = db
+    .prepare("DELETE FROM activity_events WHERE created_at < ?")
+    .run(cutoffIso);
+  const prunedExcessEvents = db
+    .prepare(
+      `DELETE FROM activity_events
+       WHERE id NOT IN (
+         SELECT id FROM activity_events ORDER BY created_at DESC LIMIT ?
+       )`,
+    )
+    .run(maxActivityEvents);
+
+  const prunedOldRuns = db
+    .prepare("DELETE FROM checker_runs WHERE status IN ('completed', 'failed') AND started_at < ?")
+    .run(cutoffIso);
+  const prunedExcessRuns = db
+    .prepare(
+      `DELETE FROM checker_runs
+       WHERE status IN ('completed', 'failed')
+         AND id NOT IN (
+           SELECT id FROM checker_runs ORDER BY started_at DESC LIMIT ?
+         )`,
+    )
+    .run(maxCheckerRuns);
+
+  try {
+    db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+  } catch {
+    // Not applicable to :memory: databases.
+  }
+
+  return {
+    prunedEvents: Number(prunedOldEvents.changes) + Number(prunedExcessEvents.changes),
+    prunedRuns: Number(prunedOldRuns.changes) + Number(prunedExcessRuns.changes),
+  };
 }
 
 /**

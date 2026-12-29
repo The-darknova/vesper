@@ -478,4 +478,33 @@ export class NodeGhAdapter implements GhAdapter {
       url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/pull/${number}`,
     };
   }
+
+  async getAuthenticatedUser(): Promise<string | null> {
+    try {
+      const stdout = (await this.execGh(["api", "user", "--jq", ".login"])).trim();
+      return stdout.length > 0 ? stdout : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async ensureFork(
+    repoSlug: string,
+  ): Promise<{ forkOwner: string; forkSlug: string; cloneUrl: string } | null> {
+    const forkOwner = await this.getAuthenticatedUser();
+    if (!forkOwner) return null;
+    const repoName = repoSlug.split("/")[1];
+    if (!repoName) return null;
+    try {
+      await this.execGh(["repo", "fork", repoSlug, "--clone=false"]);
+    } catch {
+      // Fork may already exist; proceed with computed fork coordinates.
+    }
+    const forkSlug = `${forkOwner}/${repoName}`;
+    return {
+      forkOwner,
+      forkSlug,
+      cloneUrl: `https://github.com/${forkSlug}.git`,
+    };
+  }
 }

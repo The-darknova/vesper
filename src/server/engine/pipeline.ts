@@ -1,3 +1,4 @@
+import type { UpdateTaskDraftRequest } from "../../shared/api.js";
 import type {
   AgentCliRunner,
   CategoryPolicyEngine,
@@ -17,7 +18,9 @@ import { validateBranchName } from "../../shared/validation.js";
 import { resolveRepoCheckoutPath, resolveReposDir } from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { evaluateRiskGate } from "./gating.js";
+import { ExecutionJobRegistry } from "./jobs.js";
 import { InvalidTaskTransitionError, TaskNotFoundError } from "./orchestrator.js";
+import { RepoLockManager } from "./repo-lock.js";
 import type { TelemetryService } from "./telemetry.js";
 
 function appendUniqueReason(existing: string[], candidate: string): string[] {
@@ -188,6 +191,8 @@ function buildDefaultDraftPayload(
 export class ExecutionPipeline {
   private readonly workspacesRoot: string;
   private readonly inFlightFinalTaskIds = new Set<string>();
+  private readonly repoLocks: RepoLockManager;
+  private readonly jobs: ExecutionJobRegistry;
 
   constructor(
     private readonly repos: DbRepositories,
@@ -197,11 +202,15 @@ export class ExecutionPipeline {
     private readonly policy: CategoryPolicyEngine,
     private readonly telemetry: TelemetryService,
     workspacesRoot?: string,
+    repoLocks?: RepoLockManager,
+    jobs?: ExecutionJobRegistry,
   ) {
     this.workspacesRoot = resolveReposDir(workspacesRoot);
+    this.repoLocks = repoLocks ?? new RepoLockManager();
+    this.jobs = jobs ?? new ExecutionJobRegistry();
   }
 
-  async approveAndExecute(taskId: string): Promise<KanbanTask> {
+  private dispatchTask(taskId: string): { task: KanbanTask; repo: Repository } {
     const initialTask = this.repos.tasks.getById(taskId);
     if (!initialTask) {
       throw new TaskNotFoundError(taskId);
@@ -226,17 +235,160 @@ export class ExecutionPipeline {
         `Cannot approve task ${taskId} because its status changed concurrently.`,
       );
     }
-    let task = dispatched;
+
+    this.jobs.register(`task:${dispatched.id}`);
+    this.telemetry.emitActivity({
+      botId: dispatched.assignedBotId,
+      repoId: dispatched.repoId,
+      taskId: dispatched.id,
+      eventType: "task_approved",
+      status: "info",
+      message: `Approved "${dispatched.title}" for worker execution.`,
+    });
+    this.telemetry.emitStateChanged("task", "updated", dispatched.id);
+
+    return { task: dispatched, repo };
+  }
+
+  async approveAndExecute(taskId: string): Promise<KanbanTask> {
+    const { task, repo } = this.dispatchTask(taskId);
+    return this.executeDispatchedTask(task, repo);
+  }
+
+  startApproveAsync(taskId: string): KanbanTask {
+    const { task, repo } = this.dispatchTask(taskId);
+    void this.executeDispatchedTask(task, repo);
+    return task;
+  }
+
+  cancelTask(taskId: string): KanbanTask {
+    const existing = this.repos.tasks.getById(taskId);
+    if (!existing) {
+      throw new TaskNotFoundError(taskId);
+    }
+    const updated = this.repos.tasks.transitionStatus(taskId, ["approved_dispatched", "auditing"], {
+      status: "waiting_for_approval",
+      blockingReasons: appendUniqueReason(
+        existing.blockingReasons,
+        "CANCELLED_BY_USER: Task execution was cancelled by user.",
+      ),
+    });
+    if (!updated) {
+      throw new InvalidTaskTransitionError(
+        `Cannot cancel task ${taskId} from status '${existing.status}'.`,
+      );
+    }
+    this.jobs.cancel(`task:${taskId}`);
+    for (const botId of [existing.assignedBotId, existing.auditorBotId]) {
+      if (!botId) continue;
+      const bot = this.repos.bots.getById(botId);
+      if (bot && bot.currentTaskId === taskId && bot.status === "running") {
+        this.repos.bots.setIdle(botId);
+        this.telemetry.emitStateChanged("bot", "updated", botId);
+      }
+    }
+    this.telemetry.emitActivity({
+      botId: existing.assignedBotId,
+      repoId: existing.repoId,
+      taskId,
+      eventType: "task_cancelled",
+      status: "warning",
+      message: `Cancelled execution of "${existing.title}".`,
+    });
+    this.telemetry.emitStateChanged("task", "updated", taskId);
+    return updated;
+  }
+
+  updateDraftPayload(taskId: string, patch: UpdateTaskDraftRequest): KanbanTask {
+    const task = this.repos.tasks.getById(taskId);
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+    if (task.status !== "waiting_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot edit draft payload for task ${taskId} from status '${task.status}'. Expected 'waiting_for_approval'.`,
+      );
+    }
+    const repo = this.repos.repos.getById(task.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${task.repoId}`);
+    }
+    const basePayload =
+      task.workerResult?.draftPayload ?? buildDefaultDraftPayload(task, repo, null, "");
+    if (!basePayload) {
+      throw new InvalidTaskTransitionError(
+        `Task ${taskId} does not have a public draft payload to edit.`,
+      );
+    }
+
+    if (patch.headBranch !== undefined) {
+      const check = validateBranchName(patch.headBranch);
+      if (!check.ok) throw new InvalidTaskTransitionError(check.error);
+    }
+    if (patch.baseBranch !== undefined) {
+      const check = validateBranchName(patch.baseBranch);
+      if (!check.ok) throw new InvalidTaskTransitionError(check.error);
+    }
+
+    const updatedPayload: DraftPublicPayload = {
+      ...basePayload,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.body !== undefined ? { body: patch.body } : {}),
+      ...(patch.commitMessage !== undefined ? { commitMessage: patch.commitMessage } : {}),
+      ...(patch.headBranch !== undefined ? { headBranch: patch.headBranch.trim() } : {}),
+      ...(patch.baseBranch !== undefined ? { baseBranch: patch.baseBranch.trim() } : {}),
+      ...(patch.mergeMethod !== undefined ? { mergeMethod: patch.mergeMethod } : {}),
+      ...(patch.reviewEvent !== undefined ? { reviewEvent: patch.reviewEvent } : {}),
+      ...(patch.labels !== undefined ? { labels: sanitizeLabelsOrAssignees(patch.labels) } : {}),
+      ...(patch.assignees !== undefined
+        ? { assignees: sanitizeLabelsOrAssignees(patch.assignees) }
+        : {}),
+      ...(patch.closeAfterComment !== undefined
+        ? { closeAfterComment: patch.closeAfterComment }
+        : {}),
+      repoSlug: `${repo.owner}/${repo.name}`,
+      kind: basePayload.kind,
+    };
+
+    const nextWorkerResult: WorkerExecutionResult = task.workerResult
+      ? { ...task.workerResult, draftPayload: updatedPayload }
+      : {
+          botId: task.assignedBotId ?? "manual",
+          botName: "Manual Draft",
+          success: true,
+          summary: "Draft payload edited by user.",
+          durationMs: 0,
+          checksPassed: true,
+          checkOutput: "",
+          hasMergeConflicts: false,
+          conflictFiles: [],
+          draftPayload: updatedPayload,
+          artifacts: [],
+          executedAt: new Date().toISOString(),
+        };
+
+    const updated =
+      this.repos.tasks.update(taskId, {
+        workerResult: nextWorkerResult,
+      }) ?? task;
 
     this.telemetry.emitActivity({
       botId: task.assignedBotId,
       repoId: task.repoId,
-      taskId: task.id,
-      eventType: "task_approved",
+      taskId,
+      eventType: "task_draft_updated",
       status: "info",
-      message: `Approved "${task.title}" for worker execution.`,
+      message: `Updated draft payload (${updatedPayload.kind}) for "${task.title}".`,
     });
-    this.telemetry.emitStateChanged("task", "updated", task.id);
+    this.telemetry.emitStateChanged("task", "updated", taskId);
+    return updated;
+  }
+
+  private async executeDispatchedTask(
+    initialTask: KanbanTask,
+    repo: Repository,
+  ): Promise<KanbanTask> {
+    let task = initialTask;
 
     try {
       // Hard code-enforced guard for Open Source Contributor implementation/PR actions.
@@ -421,6 +573,8 @@ export class ExecutionPipeline {
       });
       this.telemetry.emitStateChanged("task", "updated", task.id);
       return recovered;
+    } finally {
+      this.jobs.clear(`task:${task.id}`);
     }
   }
 
@@ -489,14 +643,24 @@ export class ExecutionPipeline {
       const startTime = Date.now();
 
       try {
+        let publishedUrl: string | null = null;
         if (payload) {
-          await this.executeDraftPayload(payload, repoSlug, workspacePath, repo.defaultBranch);
+          publishedUrl = await this.repoLocks.withRepoLock(repo.id, () =>
+            this.executeDraftPayload(
+              payload,
+              repoSlug,
+              workspacePath,
+              repo.defaultBranch,
+              repo.category,
+            ),
+          );
         }
 
         const doneTask =
           this.repos.tasks.update(task.id, {
             status: "done",
             blockingReasons: [],
+            publishedUrl,
             ...(task.actionType === "claim_or_attribution" ? { attributionVerified: true } : {}),
           }) ?? task;
 
@@ -928,7 +1092,8 @@ export class ExecutionPipeline {
     repoSlug: string,
     workspacePath: string,
     defaultBranch: string,
-  ): Promise<void> {
+    category: Repository["category"],
+  ): Promise<string | null> {
     const requirePositiveInt = (val: number | undefined, label: string): number => {
       if (typeof val !== "number" || !Number.isInteger(val) || val <= 0) {
         throw new Error(`Invalid or missing ${label} for draft payload '${payload.kind}'.`);
@@ -937,34 +1102,36 @@ export class ExecutionPipeline {
     };
 
     switch (payload.kind) {
-      case "comment_issue":
-        await this.gh.commentIssue(
+      case "comment_issue": {
+        const res = await this.gh.commentIssue(
           repoSlug,
           requirePositiveInt(payload.issueNumber, "issueNumber"),
           payload.body ?? "",
         );
-        return;
-      case "label_issue":
-        await this.gh.labelIssue(
-          repoSlug,
-          requirePositiveInt(payload.issueNumber, "issueNumber"),
-          sanitizeLabelsOrAssignees(payload.labels),
-        );
-        return;
-      case "assign_issue":
+        return res.url || null;
+      }
+      case "label_issue": {
+        const issueNumber = requirePositiveInt(payload.issueNumber, "issueNumber");
+        await this.gh.labelIssue(repoSlug, issueNumber, sanitizeLabelsOrAssignees(payload.labels));
+        return `https://github.com/${repoSlug}/issues/${issueNumber}`;
+      }
+      case "assign_issue": {
+        const issueNumber = requirePositiveInt(payload.issueNumber, "issueNumber");
         await this.gh.assignIssue(
           repoSlug,
-          requirePositiveInt(payload.issueNumber, "issueNumber"),
+          issueNumber,
           sanitizeLabelsOrAssignees(payload.assignees),
         );
-        return;
-      case "comment_pr":
-        await this.gh.commentPr(
+        return `https://github.com/${repoSlug}/issues/${issueNumber}`;
+      }
+      case "comment_pr": {
+        const res = await this.gh.commentPr(
           repoSlug,
           requirePositiveInt(payload.prNumber, "prNumber"),
           payload.body ?? "",
         );
-        return;
+        return res.url || null;
+      }
       case "review_pr": {
         const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
         await this.gh.reviewPr(
@@ -976,34 +1143,30 @@ export class ExecutionPipeline {
         if (payload.closeAfterComment) {
           await this.gh.closePr(repoSlug, prNumber);
         }
-        return;
+        return `https://github.com/${repoSlug}/pull/${prNumber}`;
       }
-      case "close_pr":
-        await this.gh.closePr(
-          repoSlug,
-          requirePositiveInt(payload.prNumber, "prNumber"),
-          payload.body,
-        );
-        return;
+      case "close_pr": {
+        const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
+        await this.gh.closePr(repoSlug, prNumber, payload.body);
+        return `https://github.com/${repoSlug}/pull/${prNumber}`;
+      }
       case "merge_pr": {
-        const mergeRes = await this.gh.mergePr(
-          repoSlug,
-          requirePositiveInt(payload.prNumber, "prNumber"),
-          payload.mergeMethod ?? "squash",
-        );
+        const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
+        const mergeRes = await this.gh.mergePr(repoSlug, prNumber, payload.mergeMethod ?? "squash");
         if (!mergeRes.merged) {
           throw new Error(mergeRes.message || "Pull request merge failed.");
         }
-        return;
+        return `https://github.com/${repoSlug}/pull/${prNumber}`;
       }
-      case "create_issue":
-        await this.gh.createIssue(
+      case "create_issue": {
+        const res = await this.gh.createIssue(
           repoSlug,
           payload.title ?? "Automated issue report",
           payload.body ?? "",
           sanitizeLabelsOrAssignees(payload.labels),
         );
-        return;
+        return res.url || null;
+      }
       case "create_pr": {
         const headBranchCheck = validateBranchName(payload.headBranch ?? "vesper/auto-pr");
         if (!headBranchCheck.ok) {
@@ -1018,17 +1181,53 @@ export class ExecutionPipeline {
           headBranchCheck.value,
           payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`,
         );
+        let prHeadRef = headBranchCheck.value;
         if (!pushRes.pushed) {
-          throw new Error(pushRes.message || "Failed to push branch before opening PR.");
+          let forkPushed = false;
+          if (
+            category === "contributor" &&
+            pushRes.committed &&
+            "ensureFork" in this.gh &&
+            typeof this.gh.ensureFork === "function" &&
+            "pushBranchToRemote" in this.git &&
+            typeof this.git.pushBranchToRemote === "function"
+          ) {
+            const fork = await (
+              this.gh as {
+                ensureFork: (
+                  slug: string,
+                ) => Promise<{ forkOwner: string; forkSlug: string; cloneUrl: string } | null>;
+              }
+            ).ensureFork(repoSlug);
+            if (fork) {
+              const forkPush = await (
+                this.git as {
+                  pushBranchToRemote: (
+                    p: string,
+                    r: string,
+                    u: string,
+                    b: string,
+                  ) => Promise<{ pushed: boolean; message: string }>;
+                }
+              ).pushBranchToRemote(workspacePath, "fork", fork.cloneUrl, headBranchCheck.value);
+              if (forkPush.pushed) {
+                forkPushed = true;
+                prHeadRef = `${fork.forkOwner}:${headBranchCheck.value}`;
+              }
+            }
+          }
+          if (!forkPushed) {
+            throw new Error(pushRes.message || "Failed to push branch before opening PR.");
+          }
         }
-        await this.gh.createPr(
+        const res = await this.gh.createPr(
           repoSlug,
           payload.title ?? "Automated pull request",
           payload.body ?? "",
-          headBranchCheck.value,
+          prHeadRef,
           baseBranchCheck.value,
         );
-        return;
+        return res.url || null;
       }
       case "iterate_pr": {
         const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
@@ -1046,12 +1245,12 @@ export class ExecutionPipeline {
             throw new Error(pushRes.message || "Failed to push updated PR branch.");
           }
         }
-        await this.gh.commentPr(
+        const res = await this.gh.commentPr(
           repoSlug,
           prNumber,
           payload.body ?? "Updated PR to address review feedback.",
         );
-        return;
+        return res.url || `https://github.com/${repoSlug}/pull/${prNumber}`;
       }
     }
   }

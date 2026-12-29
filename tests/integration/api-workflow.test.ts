@@ -252,6 +252,17 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     expect(health.schedulerRunning).toBe(false);
     expect(health.reposDir).toBe(path.resolve(workspacesDir));
 
+    const diagRes = await fetch(`${live.baseUrl}/api/diagnostics`);
+    expect(diagRes.status).toBe(200);
+    const diagBody = (await diagRes.json()) as { git: { available: boolean } };
+    expect(diagBody.git.available).toBe(true);
+
+    const foreignOriginRes = await fetch(`${live.baseUrl}/api/checker/run`, {
+      method: "POST",
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(foreignOriginRes.status).toBe(403);
+
     const overviewRes = await fetch(`${live.baseUrl}/api/overview`);
     expect(overviewRes.status).toBe(200);
     const overview = (await overviewRes.json()) as OverviewResponse;

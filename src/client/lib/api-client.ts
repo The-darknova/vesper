@@ -3,6 +3,7 @@ import type {
   CreateRepoRequest,
   CreateRoutineRequest,
   DeleteRepoResponse,
+  DiagnosticsResponse,
   HealthResponse,
   ListTasksQuery,
   OverviewResponse,
@@ -12,6 +13,7 @@ import type {
   UpdateBotRequest,
   UpdateRepoRequest,
   UpdateRoutineRequest,
+  UpdateTaskDraftRequest,
 } from "../../shared/api.js";
 import type {
   AgentBot,
@@ -73,6 +75,10 @@ export const apiClient = {
 
   getOverview(): Promise<OverviewResponse> {
     return requestJson<OverviewResponse>("/api/overview");
+  },
+
+  getDiagnostics(): Promise<DiagnosticsResponse> {
+    return requestJson<DiagnosticsResponse>("/api/diagnostics");
   },
 
   listRepos(): Promise<Repository[]> {
@@ -144,10 +150,20 @@ export const apiClient = {
     return requestJson<CheckerRun[]>("/api/checker/runs");
   },
 
-  triggerCheckerRun(payload: TriggerCheckerRunRequest = {}): Promise<CheckerRun> {
-    return requestJson<CheckerRun>("/api/checker/run", {
+  triggerCheckerRun(
+    payload: TriggerCheckerRunRequest = {},
+    options?: { async?: boolean },
+  ): Promise<CheckerRun> {
+    const qs = options?.async ? "?async=true" : "";
+    return requestJson<CheckerRun>(`/api/checker/run${qs}`, {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  },
+
+  cancelCheckerRun(id: string): Promise<CheckerRun> {
+    return requestJson<CheckerRun>(`/api/checker/runs/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
     });
   },
 
@@ -171,9 +187,23 @@ export const apiClient = {
     });
   },
 
-  approveTask(id: string): Promise<KanbanTask> {
-    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/approve`, {
+  approveTask(id: string, options?: { async?: boolean }): Promise<KanbanTask> {
+    const qs = options?.async ? "?async=true" : "";
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/approve${qs}`, {
       method: "POST",
+    });
+  },
+
+  cancelTask(id: string): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    });
+  },
+
+  updateTaskDraft(id: string, payload: UpdateTaskDraftRequest): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/draft`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
     });
   },
 

@@ -1,4 +1,6 @@
+import type { DatabaseSync } from "node:sqlite";
 import { validateCronExpression } from "../../shared/validation.js";
+import { runDatabaseMaintenance } from "../db/client.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { CheckerConflictError, type CheckerEngine } from "./checker.js";
 import type { TelemetryService } from "./telemetry.js";
@@ -111,12 +113,14 @@ export class SchedulerService {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private tickInFlight = false;
+  private lastMaintenanceAtMs = 0;
 
   constructor(
     private readonly repos: DbRepositories,
     private readonly checker: CheckerEngine,
     private readonly telemetry: TelemetryService,
     private readonly pollIntervalMs = 1_000,
+    private readonly db?: DatabaseSync,
   ) {}
 
   start(): void {
@@ -163,6 +167,14 @@ export class SchedulerService {
     this.tickInFlight = true;
     try {
       const nowIso = now.toISOString();
+      if (this.db && now.getTime() - this.lastMaintenanceAtMs > 6 * 3_600_000) {
+        this.lastMaintenanceAtMs = now.getTime();
+        try {
+          runDatabaseMaintenance(this.db);
+        } catch {
+          // Best-effort maintenance; never block scheduling.
+        }
+      }
       const dueRoutines = this.repos.routines.listDue(nowIso);
       const dueRoutine = dueRoutines[0];
       if (!dueRoutine) {

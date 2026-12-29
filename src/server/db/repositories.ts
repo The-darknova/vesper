@@ -113,6 +113,7 @@ interface KanbanTaskRow {
   auditor_result_json: string | null;
   blocking_reasons_json: string;
   comments_json: string;
+  published_url: string | null;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -217,6 +218,7 @@ function mapKanbanTask(row: KanbanTaskRow): KanbanTask {
     auditorResult: safeJsonParse<AuditorValidationResult | null>(row.auditor_result_json, null),
     blockingReasons: safeJsonParse<string[]>(row.blocking_reasons_json, []),
     comments: safeJsonParse<TaskComment[]>(row.comments_json, []),
+    publishedUrl: row.published_url ?? null,
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -793,6 +795,7 @@ export interface UpdateKanbanTaskInput {
   auditorResult?: AuditorValidationResult | null;
   blockingReasons?: string[];
   comments?: TaskComment[];
+  publishedUrl?: string | null;
   revision?: number;
 }
 
@@ -918,6 +921,7 @@ export class KanbanTasksRepository {
              auditor_result_json = ?,
              blocking_reasons_json = ?,
              comments_json = ?,
+             published_url = ?,
              revision = ?,
              updated_at = ?
          WHERE id = ?`,
@@ -961,6 +965,7 @@ export class KanbanTasksRepository {
             : null,
         JSON.stringify(patch.blockingReasons ?? existing.blockingReasons),
         JSON.stringify(patch.comments ?? existing.comments),
+        patch.publishedUrl !== undefined ? patch.publishedUrl : (existing.publishedUrl ?? null),
         patch.revision ?? existing.revision,
         now,
         id,

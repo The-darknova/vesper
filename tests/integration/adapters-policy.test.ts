@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { NodeAgentCliRunner } from "../../src/server/adapters/agent-cli.js";
+import { extractStructuredJson, NodeAgentCliRunner } from "../../src/server/adapters/agent-cli.js";
 import { GhAdapterError, NodeGhAdapter } from "../../src/server/adapters/gh.js";
 import { NodeGitAdapter } from "../../src/server/adapters/git.js";
 import { NodeSubprocessRunner, runCommand } from "../../src/server/adapters/process.js";
@@ -737,5 +737,24 @@ describe("DefaultCategoryPolicyEngine", () => {
       delete process.env.VESPER_GIT_AUTHOR_NAME;
       delete process.env.VESPER_GIT_AUTHOR_EMAIL;
     }
+  });
+
+  it("unwraps real CLI JSON envelopes containing fenced JSON or plain text", () => {
+    const wrappedJson = JSON.stringify({
+      type: "result",
+      result: 'Done.\n```json\n{"passed":true,"summary":"Unwrapped audit ok"}\n```',
+    });
+    expect(extractStructuredJson(wrappedJson)).toEqual({
+      passed: true,
+      summary: "Unwrapped audit ok",
+    });
+
+    const wrappedText = JSON.stringify({
+      type: "result",
+      result: "Plain inner agent summary",
+    });
+    expect(extractStructuredJson(wrappedText)).toEqual({
+      summary: "Plain inner agent summary",
+    });
   });
 });

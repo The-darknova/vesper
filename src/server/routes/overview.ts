@@ -2,14 +2,18 @@ import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { HealthResponse } from "../../shared/api.js";
+import type { DbRepositories } from "../db/repositories.js";
+import { collectDiagnostics } from "../engine/diagnostics.js";
 import type { SchedulerService } from "../engine/scheduler.js";
 import type { TelemetryService } from "../engine/telemetry.js";
 
 export interface OverviewRouteDeps {
   db: DatabaseSync;
+  repos: DbRepositories;
   scheduler: SchedulerService;
   telemetry: TelemetryService;
   reposDir: string;
+  dbPath: string;
 }
 
 export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
@@ -37,6 +41,15 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
 
   router.get("/overview", (c) => {
     return c.json(deps.telemetry.buildOverviewResponse());
+  });
+
+  router.get("/diagnostics", async (c) => {
+    const diagnostics = await collectDiagnostics({
+      repos: deps.repos,
+      reposDir: deps.reposDir,
+      dbPath: deps.dbPath,
+    });
+    return c.json(diagnostics);
   });
 
   router.get("/events/stream", (c) => {

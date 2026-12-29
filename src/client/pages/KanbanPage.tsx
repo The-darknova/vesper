@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ExternalLink,
   FileCode2,
   KanbanSquare,
   MessageSquare,
   MessageSquarePlus,
+  Pencil,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -97,12 +99,16 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<
-    "replan" | "approve" | "approve-final" | "reject" | null
+    "replan" | "approve" | "approve-final" | "reject" | "cancel" | "save-draft" | null
   >(null);
   const actionBusy = busyAction !== null;
 
   const [replanComment, setReplanComment] = useState("");
   const [rejectReason, setRejectReason] = useState("");
+  const [editingDraft, setEditingDraft] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftBody, setDraftBody] = useState("");
+  const [draftCommitMessage, setDraftCommitMessage] = useState("");
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
@@ -201,12 +207,55 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
     setBusyAction("approve");
     setError(null);
     try {
-      const updated = await apiClient.approveTask(taskId);
+      const updated = await apiClient.approveTask(taskId, { async: true });
       updateSelectedTaskInList(updated);
       await loadBoard();
       onMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to approve and dispatch task.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCancelExecution = async (taskId: string) => {
+    setBusyAction("cancel");
+    setError(null);
+    try {
+      const updated = await apiClient.cancelTask(taskId);
+      updateSelectedTaskInList(updated);
+      await loadBoard();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel task execution.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartEditDraft = (task: KanbanTask) => {
+    const dp = task.workerResult?.draftPayload;
+    setDraftTitle(dp?.title ?? "");
+    setDraftBody(dp?.body ?? "");
+    setDraftCommitMessage(dp?.commitMessage ?? "");
+    setEditingDraft(true);
+  };
+
+  const handleSaveDraft = async (taskId: string) => {
+    setBusyAction("save-draft");
+    setError(null);
+    try {
+      const updated = await apiClient.updateTaskDraft(taskId, {
+        ...(draftTitle.trim() ? { title: draftTitle.trim() } : {}),
+        body: draftBody,
+        ...(draftCommitMessage.trim() ? { commitMessage: draftCommitMessage.trim() } : {}),
+      });
+      setEditingDraft(false);
+      updateSelectedTaskInList(updated);
+      await loadBoard();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save draft payload.");
     } finally {
       setBusyAction(null);
     }
@@ -576,6 +625,18 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                   <span className="rounded-full border border-white/10 bg-[#171920] px-2.5 py-0.5 text-[11px] font-mono text-zinc-300">
                     Rev #{selectedTask.revision}
                   </span>
+                  {selectedTask.publishedUrl && (
+                    <a
+                      href={selectedTask.publishedUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      data-testid="task-published-link"
+                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-400/20"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      View on GitHub
+                    </a>
+                  )}
                 </div>
                 <h1 id="task-modal-title" className="text-lg font-bold text-white leading-snug">
                   {selectedTask.title}
@@ -720,14 +781,72 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                   {selectedTask.workerResult.draftPayload && (
                     <div
                       data-testid="task-draft-payload"
-                      className="rounded-xl border border-amber-400/35 bg-amber-950/20 p-3 space-y-1.5"
+                      className="rounded-xl border border-amber-400/35 bg-amber-950/20 p-3 space-y-2"
                     >
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-amber-200">
-                        Pending Public Draft Payload ({selectedTask.workerResult.draftPayload.kind})
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] font-mono uppercase tracking-wider text-amber-200">
+                          Pending Public Draft Payload (
+                          {selectedTask.workerResult.draftPayload.kind})
+                        </div>
+                        {selectedTask.status === "waiting_for_approval" && !editingDraft && (
+                          <button
+                            type="button"
+                            data-testid="edit-draft-btn"
+                            onClick={() => handleStartEditDraft(selectedTask)}
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-400/20"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            Edit Draft
+                          </button>
+                        )}
                       </div>
-                      <pre className="text-[11px] font-mono text-amber-100 overflow-x-auto max-h-48">
-                        {JSON.stringify(selectedTask.workerResult.draftPayload, null, 2)}
-                      </pre>
+                      {editingDraft ? (
+                        <div className="space-y-2">
+                          <input
+                            type="text"
+                            value={draftTitle}
+                            onChange={(e) => setDraftTitle(e.target.value)}
+                            placeholder="Title (optional)"
+                            className="w-full rounded-lg border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          />
+                          <textarea
+                            rows={4}
+                            value={draftBody}
+                            onChange={(e) => setDraftBody(e.target.value)}
+                            placeholder="Draft body..."
+                            className="w-full rounded-lg border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={draftCommitMessage}
+                            onChange={(e) => setDraftCommitMessage(e.target.value)}
+                            placeholder="Commit message (optional)"
+                            className="w-full rounded-lg border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingDraft(false)}
+                              className="rounded-full border border-white/12 px-3 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.06]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="save-draft-btn"
+                              disabled={actionBusy}
+                              onClick={() => void handleSaveDraft(selectedTask.id)}
+                              className="rounded-full bg-amber-400 px-3.5 py-1 text-[11px] font-semibold text-[#1A1203] hover:bg-amber-300 disabled:opacity-50"
+                            >
+                              {busyAction === "save-draft" ? "Saving..." : "Save Draft"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <pre className="text-[11px] font-mono text-amber-100 overflow-x-auto max-h-48">
+                          {JSON.stringify(selectedTask.workerResult.draftPayload, null, 2)}
+                        </pre>
+                      )}
                     </div>
                   )}
                 </section>
@@ -854,6 +973,26 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                 </form>
               )}
             </div>
+
+            {/* Sticky Cancel Footer when Executing */}
+            {(selectedTask.status === "approved_dispatched" ||
+              selectedTask.status === "auditing") && (
+              <div className="sticky bottom-0 border-t border-white/[0.08] bg-[#0D0E13]/95 backdrop-blur-lg px-6 py-4 flex items-center justify-between gap-3">
+                <span className="text-xs font-mono text-[#CFC7FF]">
+                  Task is currently {selectedTask.status.replaceAll("_", " ")}...
+                </span>
+                <button
+                  type="button"
+                  data-testid="cancel-task-btn"
+                  disabled={actionBusy}
+                  onClick={() => void handleCancelExecution(selectedTask.id)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
+                >
+                  <XCircle className="h-4 w-4" />
+                  {busyAction === "cancel" ? "Cancelling..." : "Cancel Execution"}
+                </button>
+              </div>
+            )}
 
             {/* Sticky HITL Decision Footer */}
             {(selectedTask.status === "queued_for_approval" ||

@@ -2,15 +2,19 @@ import {
   AlertTriangle,
   Bot,
   CalendarClock,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Play,
   Plus,
   RefreshCw,
   Save,
+  ShieldCheck,
   Trash2,
+  XCircle,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
+import type { DiagnosticsResponse } from "../../shared/api.js";
 import type {
   AgentBot,
   CheckerRun,
@@ -46,6 +50,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [, setClockTick] = useState(0);
   const [routines, setRoutines] = useState<ScheduledRoutine[]>([]);
   const [runs, setRuns] = useState<CheckerRun[]>([]);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsResponse | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
@@ -53,6 +58,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [busyBotId, setBusyBotId] = useState<string | null>(null);
   const [busyRoutineId, setBusyRoutineId] = useState<string | null>(null);
   const [runningChecker, setRunningChecker] = useState(false);
+  const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
 
   const [routineName, setRoutineName] = useState("");
   const [cronExpression, setCronExpression] = useState("every:15m");
@@ -63,11 +69,15 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [botsData, routinesData, runsData] = await Promise.all([
+      const [botsData, routinesData, runsData, diagData] = await Promise.all([
         apiClient.listBots(),
         apiClient.listRoutines(),
         apiClient.listCheckerRuns(),
+        apiClient.getDiagnostics().catch(() => null),
       ]);
+      if (diagData) {
+        setDiagnostics(diagData);
+      }
       setBots(botsData);
       setBotDrafts((prev) => {
         const next: Record<string, BotDraftState> = {};
@@ -207,7 +217,9 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     setRunningChecker(true);
     setError(null);
     try {
-      const run = await apiClient.triggerCheckerRun(routineId ? { routineId } : {});
+      const run = await apiClient.triggerCheckerRun(routineId ? { routineId } : {}, {
+        async: true,
+      });
       setExpandedRunId(run.id);
       await loadAll();
       onMutated();
@@ -215,6 +227,29 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       setError(err instanceof Error ? err.message : "Failed to run Checker.");
     } finally {
       setRunningChecker(false);
+    }
+  };
+
+  const handleCancelCheckerRun = async (runId: string) => {
+    setError(null);
+    try {
+      await apiClient.cancelCheckerRun(runId);
+      await loadAll();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel Checker run.");
+    }
+  };
+
+  const handleRefreshDiagnostics = async () => {
+    setCheckingDiagnostics(true);
+    try {
+      const diag = await apiClient.getDiagnostics();
+      setDiagnostics(diag);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to run preflight diagnostics.");
+    } finally {
+      setCheckingDiagnostics(false);
     }
   };
 
@@ -262,6 +297,52 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
           <span>{error}</span>
         </div>
       )}
+
+      {/* Environment Preflight Diagnostics */}
+      <section data-testid="preflight-diagnostics" className="rounded-3xl bento-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-300" />
+            <h2 className="text-sm font-semibold text-white">Environment Preflight</h2>
+          </div>
+          <button
+            type="button"
+            data-testid="recheck-diagnostics-btn"
+            disabled={checkingDiagnostics}
+            onClick={() => void handleRefreshDiagnostics()}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#14161C] px-3 py-1 text-[11px] font-medium text-zinc-200 hover:bg-[#1C1F28] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${checkingDiagnostics ? "animate-spin" : ""}`} />
+            Re-check
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {diagnostics ? (
+            [diagnostics.git, diagnostics.gh, diagnostics.ghAuth, ...diagnostics.providers].map(
+              (tool) => (
+                <span
+                  key={`${tool.name}:${tool.bin}`}
+                  title={tool.detail}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-mono ${
+                    tool.available
+                      ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-200"
+                      : "border-rose-400/35 bg-rose-400/10 text-rose-200"
+                  }`}
+                >
+                  {tool.available ? (
+                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <XCircle className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>{tool.name}</span>
+                </span>
+              ),
+            )
+          ) : (
+            <span className="text-xs font-mono text-zinc-500">Checking local CLI tools...</span>
+          )}
+        </div>
+      </section>
 
       {/* Unified Agent Bot Roster */}
       <section data-testid="bot-roster-section" className="rounded-3xl bento-card p-5 space-y-4">
@@ -672,9 +753,23 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         {run.summary || run.id}
                       </span>
                     </div>
-                    <div className="font-mono text-[11px] text-zinc-500 whitespace-nowrap">
-                      {run.queueSnapshot.length} queued | {run.reports.length} reports |{" "}
-                      {formatTimestamp(run.startedAt)}
+                    <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-500 whitespace-nowrap">
+                      {run.status === "running" && (
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleCancelCheckerRun(run.id);
+                          }}
+                          className="rounded-full border border-rose-400/40 bg-rose-400/10 px-2.5 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-400/20"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      <span>
+                        {run.queueSnapshot.length} queued | {run.reports.length} reports |{" "}
+                        {formatTimestamp(run.startedAt)}
+                      </span>
                     </div>
                   </button>
 

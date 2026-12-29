@@ -1,0 +1,36 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+
+# Database & Local Runtime State
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environments & Secrets
+.env
+.env.*
+!.env.example
+
+# Test Reports & Artifacts
+playwright-report/
+test-results/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Logs & Temp
+*.log
+tmp/
+.cache/
+
+# Agent / Worktree Artifacts
+.worktrees/

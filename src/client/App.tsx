@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OverviewResponse } from "../shared/api.js";
 import type { ActivityEvent } from "../shared/types.js";
+import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { type AppRoute, Layout } from "./components/Layout.js";
 import { apiClient } from "./lib/api-client.js";
 import { useSse } from "./lib/use-sse.js";
@@ -99,30 +100,32 @@ export function App() {
   });
 
   return (
-    <Layout
-      currentRoute={route}
-      onNavigate={navigate}
-      sseStatus={sseStatus}
-      lastEventAt={lastEventAt}
-      kpis={overview?.kpis ?? null}
-    >
-      {route === "/" && (
-        <OverviewPage
-          overview={overview}
-          loading={overviewLoading}
-          error={overviewError}
-          onRefresh={() => void fetchOverview()}
-        />
-      )}
-      {route === "/fleet" && (
-        <FleetPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
-      )}
-      {route === "/orchestration" && (
-        <OrchestrationPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
-      )}
-      {route === "/kanban" && (
-        <KanbanPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
-      )}
-    </Layout>
+    <ErrorBoundary>
+      <Layout
+        currentRoute={route}
+        onNavigate={navigate}
+        sseStatus={sseStatus}
+        lastEventAt={lastEventAt}
+        kpis={overview?.kpis ?? null}
+      >
+        {route === "/" && (
+          <OverviewPage
+            overview={overview}
+            loading={overviewLoading}
+            error={overviewError}
+            onRefresh={() => void fetchOverview()}
+          />
+        )}
+        {route === "/fleet" && (
+          <FleetPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+        )}
+        {route === "/orchestration" && (
+          <OrchestrationPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+        )}
+        {route === "/kanban" && (
+          <KanbanPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+        )}
+      </Layout>
+    </ErrorBoundary>
   );
 }

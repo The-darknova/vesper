@@ -42,11 +42,26 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
     setStatus("reconnecting");
     const source = new EventSource("/api/events/stream");
 
-    const handleOpen = () => {
+    let wasDisconnected = false;
+
+    const markConnectedAndReconcile = () => {
       setStatus("connected");
+      if (wasDisconnected) {
+        wasDisconnected = false;
+        stateCallbackRef.current?.({
+          entity: "system",
+          action: "updated",
+          timestamp: new Date().toISOString(),
+        });
+      }
+    };
+
+    const handleOpen = () => {
+      markConnectedAndReconcile();
     };
 
     const handleError = () => {
+      wasDisconnected = true;
       if (source.readyState === EventSource.CLOSED) {
         setStatus("disconnected");
       } else {
@@ -54,8 +69,13 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
       }
     };
 
+    const handlePing = () => {
+      markConnectedAndReconcile();
+      setLastEventAt(new Date().toISOString());
+    };
+
     const handleActivity = (rawEvent: MessageEvent<string>) => {
-      setStatus("connected");
+      markConnectedAndReconcile();
       const now = new Date().toISOString();
       setLastEventAt(now);
       try {
@@ -67,7 +87,7 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
     };
 
     const handleStateChanged = (rawEvent: MessageEvent<string>) => {
-      setStatus("connected");
+      markConnectedAndReconcile();
       const now = new Date().toISOString();
       setLastEventAt(now);
       try {
@@ -80,12 +100,14 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
 
     source.addEventListener("open", handleOpen);
     source.addEventListener("error", handleError);
+    source.addEventListener("ping", handlePing);
     source.addEventListener("activity", handleActivity as EventListener);
     source.addEventListener("state_changed", handleStateChanged as EventListener);
 
     return () => {
       source.removeEventListener("open", handleOpen);
       source.removeEventListener("error", handleError);
+      source.removeEventListener("ping", handlePing);
       source.removeEventListener("activity", handleActivity as EventListener);
       source.removeEventListener("state_changed", handleStateChanged as EventListener);
       source.close();

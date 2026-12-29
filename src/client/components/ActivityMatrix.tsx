@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState } from "react";
 import type { MatrixCellStatus, OverviewMatrix } from "../../shared/api.js";
 import type { ActivityEvent } from "../../shared/types.js";
-import { CategoryBadge, formatTimestamp, ROLE_LABELS } from "./Layout.js";
+import { BotAvatar, CategoryBadge, formatTimestamp, ROLE_LABELS } from "./Layout.js";
 
 interface ActivityMatrixProps {
   matrix: OverviewMatrix;
@@ -11,33 +11,33 @@ interface ActivityMatrixProps {
 
 const CELL_STYLES: Record<MatrixCellStatus, { badge: string; dot: string; label: string }> = {
   idle: {
-    badge: "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700",
-    dot: "bg-slate-600",
+    badge: "border-white/[0.06] bg-[#0B0C10]/80 text-zinc-500 hover:border-white/15",
+    dot: "bg-zinc-600",
     label: "Idle",
   },
   running: {
-    badge: "border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:border-cyan-400",
-    dot: "bg-cyan-400 animate-pulse",
+    badge: "border-[#9B8CFF]/45 bg-[#9B8CFF]/15 text-[#E4DFFF] hover:border-[#9B8CFF]",
+    dot: "bg-[#9B8CFF] animate-pulse shadow-[0_0_8px_rgba(155,140,255,0.8)]",
     label: "Running",
   },
   done: {
-    badge: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400",
-    dot: "bg-emerald-400",
+    badge: "border-emerald-400/35 bg-emerald-400/10 text-emerald-200 hover:border-emerald-400/70",
+    dot: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]",
     label: "Done",
   },
   waiting: {
-    badge: "border-amber-500/45 bg-amber-500/15 text-amber-200 hover:border-amber-400",
-    dot: "bg-amber-400",
+    badge: "border-amber-400/40 bg-amber-400/12 text-amber-200 hover:border-amber-400/75",
+    dot: "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]",
     label: "Waiting",
   },
   blocked: {
-    badge: "border-orange-500/50 bg-orange-500/15 text-orange-200 hover:border-orange-400",
-    dot: "bg-orange-400",
+    badge: "border-orange-400/45 bg-orange-400/12 text-orange-200 hover:border-orange-400/80",
+    dot: "bg-orange-400 shadow-[0_0_8px_rgba(251,146,60,0.6)]",
     label: "Blocked",
   },
   error: {
-    badge: "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:border-rose-400",
-    dot: "bg-rose-400",
+    badge: "border-rose-400/45 bg-rose-400/12 text-rose-200 hover:border-rose-400/80",
+    dot: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.7)]",
     label: "Error",
   },
 };
@@ -70,20 +70,17 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
     : [];
 
   return (
-    <section
-      data-testid="activity-matrix"
-      className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-4"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <section data-testid="activity-matrix" className="rounded-3xl bento-card p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-slate-100">
-            Activity Overview Matrix (Bots x Repositories)
+          <h3 className="text-base font-semibold tracking-tight text-white">
+            Activity Overview Matrix
           </h3>
-          <p className="text-xs text-slate-400">
-            Click any cell to inspect latest bot-repository telemetry and policy events
+          <p className="text-xs text-zinc-400">
+            Bots x Repositories - click any cell to inspect telemetry and policy events
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300">
+        <div className="flex flex-wrap items-center gap-3 rounded-full border border-white/[0.06] bg-[#0B0C10] px-3 py-1.5 text-[11px] font-mono text-zinc-300">
           {(["running", "done", "waiting", "blocked", "error", "idle"] as MatrixCellStatus[]).map(
             (st) => (
               <span key={st} className="inline-flex items-center gap-1.5">
@@ -96,22 +93,24 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
       </div>
 
       {matrix.repos.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs font-mono text-slate-500">
+        <div className="rounded-2xl border border-dashed border-white/[0.08] hatch-track p-8 text-center text-xs font-mono text-zinc-500">
           No repositories registered in Fleet yet. Register a repository on the Fleet page to
           populate the matrix.
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto obsidian-scroll">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-slate-800 text-slate-400">
-                <th className="py-2 pr-4 font-mono uppercase tracking-wider text-[11px]">
+              <tr className="border-b border-white/[0.07] text-zinc-400">
+                <th className="py-2.5 pr-4 font-mono uppercase tracking-wider text-[10px]">
                   Agent Bot
                 </th>
                 {matrix.repos.map((repo) => (
-                  <th key={repo.id} className="px-2 py-2 font-medium min-w-[140px]">
+                  <th key={repo.id} className="px-2 py-2.5 font-medium min-w-[150px]">
                     <div
-                      className="font-mono text-slate-200 truncate max-w-[180px]"
+                      className={`font-mono text-zinc-100 truncate ${
+                        matrix.repos.length > 2 ? "max-w-[260px]" : ""
+                      }`}
                       title={repo.slug}
                     >
                       {repo.slug}
@@ -123,13 +122,18 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/70">
+            <tbody className="divide-y divide-white/[0.05]">
               {matrix.bots.map((bot) => (
-                <tr key={bot.id} className="hover:bg-slate-950/40">
+                <tr key={bot.id} className="hover:bg-white/[0.02] transition-colors">
                   <td className="py-2.5 pr-4 whitespace-nowrap">
-                    <div className="font-semibold text-slate-100">{bot.name}</div>
-                    <div className="text-[11px] font-mono text-slate-400">
-                      {ROLE_LABELS[bot.role]}
+                    <div className="flex items-center gap-2.5">
+                      <BotAvatar name={bot.name} size="sm" />
+                      <div>
+                        <div className="font-semibold text-zinc-100">{bot.name}</div>
+                        <div className="text-[11px] font-mono text-zinc-500">
+                          {ROLE_LABELS[bot.role]}
+                        </div>
+                      </div>
                     </div>
                   </td>
                   {matrix.repos.map((repo) => {
@@ -149,16 +153,16 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
                           onClick={() =>
                             setSelectedCell(isSelected ? null : { botId: bot.id, repoId: repo.id })
                           }
-                          className={`w-full rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                          className={`w-full rounded-xl border px-3 py-2 text-left transition-all ${
                             style.badge
-                          } ${isSelected ? "ring-2 ring-cyan-400/70" : ""}`}
+                          } ${isSelected ? "ring-2 ring-[#9B8CFF]/75" : ""}`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="inline-flex items-center gap-1.5 font-mono text-[11px]">
                               <span className={`h-2 w-2 rounded-full ${style.dot}`} />
                               {style.label}
                             </span>
-                            <span className="font-mono text-[11px] tabular-nums opacity-85">
+                            <span className="font-mono text-[11px] tabular-nums opacity-80">
                               {count}
                             </span>
                           </div>
@@ -176,12 +180,12 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
       {selectedCell && selectedBot && selectedRepo && (
         <div
           data-testid="matrix-cell-inspector"
-          className="rounded-lg border border-cyan-500/40 bg-slate-950/90 p-3 space-y-2"
+          className="rounded-2xl border border-[#9B8CFF]/35 bg-[#0B0C10]/95 p-4 space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-mono text-cyan-200">
-              <span className="font-semibold">{selectedBot.name}</span> on{" "}
-              <span className="font-semibold">{selectedRepo.slug}</span> -{" "}
+            <div className="text-xs font-mono text-[#DDD7FF]">
+              <span className="font-semibold text-white">{selectedBot.name}</span> on{" "}
+              <span className="font-semibold text-white">{selectedRepo.slug}</span> -{" "}
               {selectedCellData ? CELL_STYLES[selectedCellData.status].label : "Idle"} (
               {selectedCellData?.count ?? 0} events, last:{" "}
               {formatTimestamp(selectedCellData?.lastEventAt ?? null)})
@@ -190,29 +194,29 @@ export function ActivityMatrix({ matrix, recentEvents }: ActivityMatrixProps) {
               type="button"
               onClick={() => setSelectedCell(null)}
               aria-label="Close cell inspector"
-              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              className="rounded-full p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white transition-colors"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
           {matchingEvents.length === 0 ? (
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-zinc-400">
               No recent activity events recorded for this bot and repository pair.
             </p>
           ) : (
-            <ul className="space-y-1.5 max-h-40 overflow-y-auto">
+            <ul className="space-y-1.5 max-h-44 overflow-y-auto obsidian-scroll pr-1">
               {matchingEvents.slice(0, 6).map((evt) => (
                 <li
                   key={evt.id}
-                  className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs flex items-start justify-between gap-3"
+                  className="rounded-xl border border-white/[0.06] bg-[#13151B] px-3 py-2 text-xs flex items-start justify-between gap-3"
                 >
                   <div>
-                    <span className="font-mono text-[11px] text-cyan-300 mr-2">
+                    <span className="font-mono text-[11px] text-[#B8ACFF] mr-2">
                       [{evt.eventType}]
                     </span>
-                    <span className="text-slate-200">{evt.message}</span>
+                    <span className="text-zinc-200">{evt.message}</span>
                   </div>
-                  <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                  <span className="font-mono text-[11px] text-zinc-500 whitespace-nowrap">
                     {formatTimestamp(evt.createdAt)}
                   </span>
                 </li>

@@ -21,13 +21,13 @@ interface FleetPageProps {
 const CATEGORY_RULE_CARDS: Array<{
   category: RepoCategory;
   title: string;
-  accent: string;
+  barColor: string;
   rules: string[];
 }> = [
   {
     category: "maintainer",
     title: "Maintainer",
-    accent: "border-cyan-500/40 bg-cyan-500/5",
+    barColor: "bg-sky-400",
     rules: [
       "Triage issues, assign labels/owners, and reply to community discussions.",
       "Review PRs with code checks, E2E verification, and merge conflict inspection.",
@@ -37,7 +37,7 @@ const CATEGORY_RULE_CARDS: Array<{
   {
     category: "collaborator",
     title: "Collaborator",
-    accent: "border-indigo-500/40 bg-indigo-500/5",
+    barColor: "bg-[#9B8CFF]",
     rules: [
       "Inspect repository guidelines, claim issues, implement changes, and open PRs.",
       "Iterate on maintainer review feedback and request re-review until merged.",
@@ -47,7 +47,7 @@ const CATEGORY_RULE_CARDS: Array<{
   {
     category: "contributor",
     title: "Open Source Contributor",
-    accent: "border-amber-500/40 bg-amber-500/5",
+    barColor: "bg-amber-400",
     rules: [
       "HARD GUARD: Never checkout branches or start implementation until guidelines are inspected.",
       "HARD GUARD: Attribution or claim approval must be verified per repo rule before open_pr execution.",
@@ -58,23 +58,30 @@ const CATEGORY_RULE_CARDS: Array<{
 
 export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
   const [repos, setRepos] = useState<Repository[]>([]);
+  const [reposDir, setReposDir] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
 
-  // Registration form state
   const [url, setUrl] = useState("");
   const [category, setCategory] = useState<RepoCategory>("maintainer");
   const [attributionRule, setAttributionRule] = useState<AttributionRule>("require_claim_comment");
   const [defaultBranch, setDefaultBranch] = useState("main");
   const [enabled, setEnabled] = useState(true);
+  const [cloneNow, setCloneNow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const loadRepos = useCallback(async () => {
     try {
       setError(null);
-      const data = await apiClient.listRepos();
+      const [data, health] = await Promise.all([
+        apiClient.listRepos(),
+        apiClient.getHealth().catch(() => null),
+      ]);
       setRepos(data);
+      if (health?.reposDir) {
+        setReposDir(health.reposDir);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load repositories.");
     } finally {
@@ -103,6 +110,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
         attributionRule,
         defaultBranch: defaultBranch.trim() || "main",
         enabled,
+        cloneNow,
       });
       setUrl("");
       await loadRepos();
@@ -160,13 +168,13 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
   };
 
   return (
-    <div data-testid="fleet-page" className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div data-testid="fleet-page" className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-100">
-            Repository Fleet & Category Policy Rules
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            Repository Fleet & Policy Rules
           </h1>
-          <p className="text-sm text-slate-400">
+          <p className="mt-0.5 text-sm text-zinc-400">
             Register repositories under Maintainer, Collaborator, or Open Source Contributor
             governance
           </p>
@@ -174,7 +182,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
         <button
           type="button"
           onClick={() => void loadRepos()}
-          className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-[#14161C] px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-[#1C1F28] transition-colors"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           Refresh Fleet
@@ -185,14 +193,14 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
         <div
           role="alert"
           data-testid="fleet-error-banner"
-          className="rounded-lg border border-rose-500/50 bg-rose-950/60 px-4 py-3 text-sm text-rose-200 flex items-center gap-2"
+          className="rounded-2xl border border-rose-400/35 bg-rose-950/40 px-4 py-3 text-sm text-rose-200 flex items-center gap-2.5"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* Category Rules Reference Cards */}
+      {/* Category Governance Cards */}
       <section
         aria-label="Category Governance Rules"
         className="grid grid-cols-1 md:grid-cols-3 gap-4"
@@ -201,17 +209,18 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
           <div
             key={card.category}
             data-testid={`category-rule-card-${card.category}`}
-            className={`rounded-xl border p-4 space-y-2.5 ${card.accent}`}
+            className="rounded-3xl bento-card p-5 space-y-3"
           >
+            <div className={`h-1 w-10 rounded-full ${card.barColor}`} />
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-slate-100">{card.title}</h2>
+              <h2 className="text-base font-semibold text-white">{card.title}</h2>
               <CategoryBadge category={card.category} />
             </div>
-            <ul className="space-y-1.5 text-xs text-slate-300">
+            <ul className="space-y-2 text-xs text-zinc-300">
               {card.rules.map((rule) => (
                 <li key={rule} className="flex items-start gap-2">
-                  <Shield className="h-3.5 w-3.5 shrink-0 text-slate-400 mt-0.5" />
-                  <span>{rule}</span>
+                  <Shield className="h-3.5 w-3.5 shrink-0 text-zinc-500 mt-0.5" />
+                  <span className="leading-relaxed">{rule}</span>
                 </li>
               ))}
             </ul>
@@ -220,122 +229,156 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
       </section>
 
       {/* Register Repository Form */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-        <h2 className="text-sm font-semibold text-slate-100 mb-3">Register Repository</h2>
+      <section className="rounded-3xl bento-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white">Register Repository</h2>
+            <p className="text-xs text-zinc-400">
+              Connect a GitHub HTTPS/SSH URL or local bare git repository path
+            </p>
+          </div>
+          {reposDir && (
+            <div
+              data-testid="fleet-repos-dir"
+              className="rounded-full border border-white/10 bg-[#0B0C10] px-3 py-1 text-[11px] font-mono text-zinc-300 max-w-full truncate"
+              title={reposDir}
+            >
+              Default Repos Folder: <span className="text-[#CFC7FF]">{reposDir}</span>
+            </div>
+          )}
+        </div>
         <form
           onSubmit={(e) => void handleRegister(e)}
           data-testid="register-repo-form"
-          className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          className="space-y-4"
         >
-          <div className="md:col-span-5">
-            <label htmlFor="repo-url-input" className="block text-xs font-mono text-slate-400 mb-1">
-              Repository URL or Local Git Path
-            </label>
-            <input
-              id="repo-url-input"
-              data-testid="repo-url-input"
-              type="text"
-              required
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://github.com/org/repo or /path/to/org/repo.git"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
-            />
-          </div>
-
-          <div className="md:col-span-2">
-            <label
-              htmlFor="repo-category-select"
-              className="block text-xs font-mono text-slate-400 mb-1"
-            >
-              Category
-            </label>
-            <select
-              id="repo-category-select"
-              data-testid="repo-category-select"
-              value={category}
-              onChange={(e) => setCategory(e.target.value as RepoCategory)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
-            >
-              <option value="maintainer">Maintainer</option>
-              <option value="collaborator">Collaborator</option>
-              <option value="contributor">Open Source Contributor</option>
-            </select>
-          </div>
-
-          <div className="md:col-span-3">
-            <label
-              htmlFor="repo-attribution-select"
-              className="block text-xs font-mono text-slate-400 mb-1"
-            >
-              Attribution Rule
-            </label>
-            <select
-              id="repo-attribution-select"
-              data-testid="repo-attribution-select"
-              value={attributionRule}
-              onChange={(e) => setAttributionRule(e.target.value as AttributionRule)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
-            >
-              <option value="require_claim_comment">Claim Comment Required</option>
-              <option value="auto_assign">Auto Assign</option>
-              <option value="require_maintainer_approval">Maintainer Approval Required</option>
-              <option value="none">No Attribution Gate</option>
-            </select>
-          </div>
-
-          <div className="md:col-span-2 flex items-center gap-2">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-5">
+              <label
+                htmlFor="repo-url-input"
+                className="block text-[11px] font-mono text-zinc-400 mb-1.5"
+              >
+                Repository URL or Local Git Path
+              </label>
               <input
-                type="checkbox"
-                data-testid="repo-enabled-checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-950 text-cyan-500"
+                id="repo-url-input"
+                data-testid="repo-url-input"
+                type="text"
+                required
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://github.com/org/repo or /path/to/org/repo.git"
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
               />
-              Enabled
-            </label>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="repo-category-select"
+                className="block text-[11px] font-mono text-zinc-400 mb-1.5"
+              >
+                Category
+              </label>
+              <select
+                id="repo-category-select"
+                data-testid="repo-category-select"
+                value={category}
+                onChange={(e) => setCategory(e.target.value as RepoCategory)}
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+              >
+                <option value="maintainer">Maintainer</option>
+                <option value="collaborator">Collaborator</option>
+                <option value="contributor">Open Source Contributor</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-3">
+              <label
+                htmlFor="repo-attribution-select"
+                className="block text-[11px] font-mono text-zinc-400 mb-1.5"
+              >
+                Attribution Rule
+              </label>
+              <select
+                id="repo-attribution-select"
+                data-testid="repo-attribution-select"
+                value={attributionRule}
+                onChange={(e) => setAttributionRule(e.target.value as AttributionRule)}
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+              >
+                <option value="require_claim_comment">Claim Comment Required</option>
+                <option value="auto_assign">Auto Assign</option>
+                <option value="require_maintainer_approval">Maintainer Approval Required</option>
+                <option value="none">No Attribution Gate</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="repo-branch-input"
+                className="block text-[11px] font-mono text-zinc-400 mb-1.5"
+              >
+                Default Branch
+              </label>
+              <input
+                id="repo-branch-input"
+                data-testid="repo-branch-input"
+                type="text"
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                placeholder="main"
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3.5 text-xs font-mono text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-5">
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="repo-enabled-checkbox"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                  className="rounded border-white/20 bg-[#0B0C10]"
+                />
+                Enabled
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="repo-clone-now-checkbox"
+                  checked={cloneNow}
+                  onChange={(e) => setCloneNow(e.target.checked)}
+                  className="rounded border-white/20 bg-[#0B0C10]"
+                />
+                Clone remote repository immediately into Default Repos Folder
+              </label>
+            </div>
+
             <button
               type="submit"
               data-testid="register-repo-submit"
               disabled={submitting}
-              className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full bg-white px-5 h-10 text-xs font-semibold text-[#090A0D] hover:bg-zinc-200 transition-colors disabled:opacity-50"
             >
               <Plus className="h-4 w-4" />
               {submitting ? "Adding..." : "Register"}
             </button>
-          </div>
-
-          <div className="md:col-span-3">
-            <label
-              htmlFor="repo-branch-input"
-              className="block text-xs font-mono text-slate-400 mb-1"
-            >
-              Default Branch
-            </label>
-            <input
-              id="repo-branch-input"
-              data-testid="repo-branch-input"
-              type="text"
-              value={defaultBranch}
-              onChange={(e) => setDefaultBranch(e.target.value)}
-              placeholder="main"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-            />
           </div>
         </form>
       </section>
 
       {/* Registered Repositories List */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-100">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-base font-semibold text-white">
             Registered Repositories ({repos.length})
           </h2>
         </div>
 
         {repos.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center text-sm text-slate-400">
+          <div className="rounded-3xl border border-dashed border-white/[0.08] hatch-track p-10 text-center text-sm text-zinc-500">
             No repositories registered yet. Use the form above to add a Maintainer, Collaborator, or
             Open Source Contributor repository.
           </div>
@@ -345,33 +388,45 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
               const isBusy = busyRepoId === repo.id;
               const slug = `${repo.owner}/${repo.name}`;
               const hasGuidelines = repo.guidelinesSummary.trim().length > 0;
+              const isCloneMissing = repo.guidelinesSummary.includes(
+                "Local repository clone not present",
+              );
 
               return (
                 <article
                   key={repo.id}
                   data-testid={`repo-card-${slug}`}
-                  className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3"
+                  className="rounded-3xl bento-card p-5 space-y-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
+                    <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <FolderGit2 className="h-4 w-4 text-cyan-400 shrink-0" />
-                        <span className="font-mono text-sm font-bold text-slate-100">{slug}</span>
+                        <span className="h-8 w-8 rounded-xl bg-[#9B8CFF]/12 border border-[#9B8CFF]/25 flex items-center justify-center text-[#CFC7FF] shrink-0">
+                          <FolderGit2 className="h-4 w-4" />
+                        </span>
+                        <span className="font-mono text-sm font-bold text-white">{slug}</span>
                         <CategoryBadge category={repo.category} />
-                        <span className="inline-flex items-center rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-xs font-mono text-slate-300">
+                        <span className="inline-flex items-center rounded-full border border-white/10 bg-[#0B0C10] px-2.5 py-0.5 text-[11px] font-mono text-zinc-300">
                           {ATTRIBUTION_LABELS[repo.attributionRule]}
                         </span>
                         <span
-                          className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-mono ${
+                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-mono ${
                             repo.enabled
-                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                              : "border-slate-700 bg-slate-950 text-slate-400"
+                              ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200"
+                              : "border-white/10 bg-white/[0.04] text-zinc-400"
                           }`}
                         >
                           {repo.enabled ? "Enabled" : "Paused"}
                         </span>
                       </div>
-                      <div className="text-xs font-mono text-slate-400 break-all">{repo.url}</div>
+                      <div className="text-xs font-mono text-zinc-500 break-all pl-10">
+                        {repo.url}
+                      </div>
+                      {repo.localPath && (
+                        <div className="text-[11px] font-mono text-zinc-600 break-all pl-10">
+                          Checkout: {repo.localPath}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -380,7 +435,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                         data-testid={`inspect-guidelines-btn-${slug}`}
                         disabled={isBusy}
                         onClick={() => void handleInspectGuidelines(repo.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1.5 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/20 transition-colors disabled:opacity-50"
                       >
                         <SearchCheck className="h-3.5 w-3.5" />
                         Re-inspect Guidelines
@@ -390,7 +445,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                         data-testid={`toggle-repo-enabled-${slug}`}
                         disabled={isBusy}
                         onClick={() => void handleUpdateRepo(repo.id, { enabled: !repo.enabled })}
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                        className="rounded-full border border-white/12 bg-[#0B0C10] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] transition-colors disabled:opacity-50"
                       >
                         {repo.enabled ? "Disable" : "Enable"}
                       </button>
@@ -400,7 +455,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                         disabled={isBusy}
                         onClick={() => void handleDeleteRepo(repo.id)}
                         aria-label={`Delete ${slug}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-400/10 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-400/20 transition-colors disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Delete
@@ -408,12 +463,11 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                     </div>
                   </div>
 
-                  {/* Inline Controls & Guidelines Status */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-2 border-t border-slate-800/80 items-start">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-3 border-t border-white/[0.06] items-start">
                     <div className="lg:col-span-3">
                       <label
                         htmlFor={`edit-repo-category-${repo.id}`}
-                        className="block text-[11px] font-mono text-slate-400 mb-1"
+                        className="block text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5"
                       >
                         Category Policy
                       </label>
@@ -428,7 +482,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                             category: e.target.value as RepoCategory,
                           })
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+                        className="w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
                       >
                         <option value="maintainer">Maintainer</option>
                         <option value="collaborator">Collaborator</option>
@@ -439,7 +493,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                     <div className="lg:col-span-3">
                       <label
                         htmlFor={`edit-repo-attribution-${repo.id}`}
-                        className="block text-[11px] font-mono text-slate-400 mb-1"
+                        className="block text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5"
                       >
                         Attribution Rule
                       </label>
@@ -454,7 +508,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                             attributionRule: e.target.value as AttributionRule,
                           })
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+                        className="w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
                       >
                         <option value="require_claim_comment">Claim Comment Required</option>
                         <option value="auto_assign">Auto Assign</option>
@@ -465,21 +519,26 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                       </select>
                     </div>
 
-                    <div className="lg:col-span-6 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-300">
-                          {hasGuidelines ? (
+                    <div className="lg:col-span-6 rounded-2xl border border-white/[0.06] bg-[#0B0C10] p-3 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-200">
+                          {hasGuidelines && !isCloneMissing ? (
                             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                           ) : (
                             <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
                           )}
-                          Guidelines Status: {hasGuidelines ? "Inspected" : "Pending inspection"}
+                          Guidelines:{" "}
+                          {!hasGuidelines
+                            ? "Pending inspection"
+                            : isCloneMissing
+                              ? "Pending local clone"
+                              : "Inspected"}
                         </span>
-                        <span className="font-mono text-[11px] text-slate-500">
+                        <span className="font-mono text-[11px] text-zinc-500">
                           Last scan: {formatTimestamp(repo.lastScannedAt)}
                         </span>
                       </div>
-                      <p className="text-slate-300 leading-relaxed">
+                      <p className="text-zinc-300 leading-relaxed">
                         {hasGuidelines
                           ? repo.guidelinesSummary
                           : "No guidelines summary captured yet. Click Re-inspect Guidelines to check CONTRIBUTING.md, AGENTS.md, and PR templates."}

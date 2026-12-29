@@ -19,6 +19,7 @@ import type {
   ScheduledRoutine,
 } from "../../shared/types.js";
 import {
+  BotAvatar,
   CategoryBadge,
   formatIdleDuration,
   formatTimestamp,
@@ -41,6 +42,8 @@ interface BotDraftState {
 export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPageProps) {
   const [bots, setBots] = useState<AgentBot[]>([]);
   const [botDrafts, setBotDrafts] = useState<Record<string, BotDraftState>>({});
+  const [dirtyBotIds, setDirtyBotIds] = useState<Set<string>>(() => new Set());
+  const [, setClockTick] = useState(0);
   const [routines, setRoutines] = useState<ScheduledRoutine[]>([]);
   const [runs, setRuns] = useState<CheckerRun[]>([]);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
@@ -51,7 +54,6 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [busyRoutineId, setBusyRoutineId] = useState<string | null>(null);
   const [runningChecker, setRunningChecker] = useState(false);
 
-  // Create routine form
   const [routineName, setRoutineName] = useState("");
   const [cronExpression, setCronExpression] = useState("every:15m");
   const [categoryFilter, setCategoryFilter] = useState<RoutineCategoryFilter>("all");
@@ -70,11 +72,15 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       setBotDrafts((prev) => {
         const next: Record<string, BotDraftState> = {};
         for (const bot of botsData) {
-          next[bot.id] = prev[bot.id] ?? {
-            cliProvider: bot.cliProvider,
-            model: bot.model,
-            customCommand: bot.customCommand ?? "",
-          };
+          const existingDraft = prev[bot.id];
+          next[bot.id] =
+            dirtyBotIds.has(bot.id) && existingDraft
+              ? existingDraft
+              : {
+                  cliProvider: bot.cliProvider,
+                  model: bot.model,
+                  customCommand: bot.customCommand ?? "",
+                };
         }
         return next;
       });
@@ -89,6 +95,13 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     } finally {
       setLoading(false);
     }
+  }, [dirtyBotIds]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockTick((tick) => tick + 1);
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -103,6 +116,10 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       model: bot.model,
       customCommand: bot.customCommand ?? "",
     };
+    if (draft.cliProvider === "custom" && !draft.customCommand.trim()) {
+      setError(`Bot ${bot.name} uses 'custom' provider and requires a custom command executable.`);
+      return;
+    }
     setBusyBotId(bot.id);
     setError(null);
     try {
@@ -112,6 +129,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         customCommand: draft.customCommand.trim() ? draft.customCommand.trim() : null,
       });
       setBots((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+      setDirtyBotIds((prev) => {
+        const next = new Set(prev);
+        next.delete(updated.id);
+        return next;
+      });
       setBotDrafts((prev) => ({
         ...prev,
         [updated.id]: {
@@ -197,13 +219,13 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   };
 
   return (
-    <div data-testid="orchestration-page" className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div data-testid="orchestration-page" className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-100">
-            Orchestration Roster, Routines & Checker Queue
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            Orchestration Roster & Checker Queue
           </h1>
-          <p className="text-sm text-slate-400">
+          <p className="mt-0.5 text-sm text-zinc-400">
             Configure named agent bot providers, manage cron/interval routines, and run the Main
             Checker
           </p>
@@ -212,7 +234,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
           <button
             type="button"
             onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#14161C] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#1C1F28] transition-colors"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
@@ -222,7 +244,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
             data-testid="run-checker-now-btn"
             disabled={runningChecker}
             onClick={() => void handleRunChecker()}
-            className="inline-flex items-center gap-2 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-[#090A0D] hover:bg-zinc-200 shadow-[0_2px_14px_rgba(255,255,255,0.16)] transition-colors disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" />
             {runningChecker ? "Running Checker..." : "Run Checker Now"}
@@ -234,43 +256,44 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         <div
           role="alert"
           data-testid="orchestration-error-banner"
-          className="rounded-lg border border-rose-500/50 bg-rose-950/60 px-4 py-3 text-sm text-rose-200 flex items-center gap-2"
+          className="rounded-2xl border border-rose-400/35 bg-rose-950/40 px-4 py-3 text-sm text-rose-200 flex items-center gap-2.5"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
           <span>{error}</span>
         </div>
       )}
 
       {/* Unified Agent Bot Roster */}
-      <section
-        data-testid="bot-roster-section"
-        className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Bot className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              Named Agent Bot Roster ({bots.length})
-            </h2>
+      <section data-testid="bot-roster-section" className="rounded-3xl bento-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="h-8 w-8 rounded-xl bg-[#9B8CFF]/12 border border-[#9B8CFF]/25 flex items-center justify-center text-[#CFC7FF]">
+              <Bot className="h-4 w-4" />
+            </span>
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Named Agent Bot Roster ({bots.length})
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Supports claude, codex, agy, opencode, and custom executables
+              </p>
+            </div>
           </div>
-          <span className="text-xs font-mono text-slate-400">
-            Supports claude, codex, agy, opencode, and custom executables
-          </span>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto obsidian-scroll">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-slate-800 text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                <th className="py-2 pr-3">Bot</th>
-                <th className="py-2 px-3">Status & Activity</th>
-                <th className="py-2 px-3">CLI Provider</th>
-                <th className="py-2 px-3">Model</th>
-                <th className="py-2 px-3">Custom Command</th>
-                <th className="py-2 pl-3 text-right">Save</th>
+              <tr className="border-b border-white/[0.07] text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                <th className="py-2.5 pr-3">Bot</th>
+                <th className="py-2.5 px-3">Status & Activity</th>
+                <th className="py-2.5 px-3">CLI Provider</th>
+                <th className="py-2.5 px-3">Model</th>
+                <th className="py-2.5 px-3">Custom Command</th>
+                <th className="py-2.5 pl-3 text-right">Save</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/70">
+            <tbody className="divide-y divide-white/[0.05]">
               {bots.map((bot) => {
                 const draft = botDrafts[bot.id] ?? {
                   cliProvider: bot.cliProvider,
@@ -278,51 +301,70 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                   customCommand: bot.customCommand ?? "",
                 };
                 const isBusy = busyBotId === bot.id;
+                const isDirty = dirtyBotIds.has(bot.id);
 
                 return (
-                  <tr key={bot.id} data-testid={`roster-bot-${bot.name}`} className="align-top">
+                  <tr
+                    key={bot.id}
+                    data-testid={`roster-bot-${bot.name}`}
+                    className="align-middle hover:bg-white/[0.015] transition-colors"
+                  >
                     <td className="py-3 pr-3 whitespace-nowrap">
-                      <div className="font-semibold text-slate-100">{bot.name}</div>
-                      <div className="text-[11px] font-mono text-slate-400">
-                        {ROLE_LABELS[bot.role]}
+                      <div className="flex items-center gap-2.5">
+                        <BotAvatar name={bot.name} status={bot.status} size="sm" />
+                        <div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold text-zinc-100">{bot.name}</span>
+                            {isDirty && (
+                              <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-mono text-amber-200">
+                                Unsaved
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-zinc-500">
+                            {ROLE_LABELS[bot.role]}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="py-3 px-3 min-w-[220px]">
                       <div className="flex items-center gap-2 mb-1">
                         <span
-                          className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${
                             bot.status === "running"
-                              ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
+                              ? "border-emerald-400/35 bg-emerald-400/12 text-emerald-200"
                               : bot.status === "error"
-                                ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-                                : "border-slate-700 bg-slate-950 text-slate-300"
+                                ? "border-rose-400/40 bg-rose-400/12 text-rose-200"
+                                : "border-white/10 bg-white/[0.04] text-zinc-300"
                           }`}
                         >
                           {bot.status}
                         </span>
                         {bot.status === "idle" && (
-                          <span className="text-[11px] font-mono text-slate-500">
+                          <span className="text-[11px] font-mono text-zinc-500">
                             Idle {formatIdleDuration(bot.idleSince)}
                           </span>
                         )}
                       </div>
-                      <div className="text-slate-300">{bot.currentActivity}</div>
+                      <div className="text-zinc-300">{bot.currentActivity}</div>
                     </td>
                     <td className="py-3 px-3">
                       <select
                         aria-label={`CLI Provider for ${bot.name}`}
                         data-testid={`bot-provider-select-${bot.name}`}
                         value={draft.cliProvider}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const value = e.target.value as CliProvider;
+                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
                               ...draft,
-                              cliProvider: e.target.value as CliProvider,
+                              cliProvider: value,
                             },
-                          }))
-                        }
-                        className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-100 focus:border-cyan-500 focus:outline-none"
+                          }));
+                        }}
+                        className="rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
                       >
                         <option value="claude">claude</option>
                         <option value="codex">codex</option>
@@ -338,16 +380,18 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         data-testid={`bot-model-input-${bot.name}`}
                         value={draft.model}
                         placeholder="default model"
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
                               ...draft,
-                              model: e.target.value,
+                              model: value,
                             },
-                          }))
-                        }
-                        className="w-36 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                          }));
+                        }}
+                        className="w-36 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
                       />
                     </td>
                     <td className="py-3 px-3">
@@ -356,17 +400,23 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         aria-label={`Custom command for ${bot.name}`}
                         data-testid={`bot-custom-cmd-${bot.name}`}
                         value={draft.customCommand}
-                        placeholder="/path/to/bin (optional)"
-                        onChange={(e) =>
+                        placeholder={
+                          draft.cliProvider === "custom"
+                            ? "/path/to/bin (required)"
+                            : "/path/to/bin"
+                        }
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
                               ...draft,
-                              customCommand: e.target.value,
+                              customCommand: value,
                             },
-                          }))
-                        }
-                        className="w-44 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                          }));
+                        }}
+                        className="w-52 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
                       />
                     </td>
                     <td className="py-3 pl-3 text-right">
@@ -375,7 +425,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         data-testid={`save-bot-btn-${bot.name}`}
                         disabled={isBusy}
                         onClick={() => void handleSaveBot(bot)}
-                        className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1.5 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/25 transition-colors disabled:opacity-50"
                       >
                         <Save className="h-3.5 w-3.5" />
                         Save
@@ -392,22 +442,29 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       {/* Scheduled Routines Manager */}
       <section
         data-testid="scheduled-routines-section"
-        className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-4"
+        className="rounded-3xl bento-card p-5 space-y-4"
       >
-        <div className="flex items-center gap-2">
-          <CalendarClock className="h-4 w-4 text-indigo-400" />
-          <h2 className="text-sm font-semibold text-slate-100">Scheduled Checker Routines</h2>
+        <div className="flex items-center gap-2.5">
+          <span className="h-8 w-8 rounded-xl bg-emerald-400/12 border border-emerald-400/25 flex items-center justify-center text-emerald-300">
+            <CalendarClock className="h-4 w-4" />
+          </span>
+          <div>
+            <h2 className="text-base font-semibold text-white">Scheduled Checker Routines</h2>
+            <p className="text-xs text-zinc-400">
+              Automate periodic fleet sweeps with 5-field cron or interval syntax
+            </p>
+          </div>
         </div>
 
         <form
           onSubmit={(e) => void handleCreateRoutine(e)}
           data-testid="create-routine-form"
-          className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+          className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-2xl border border-white/[0.06] bg-[#0B0C10] p-3.5"
         >
           <div className="md:col-span-4">
             <label
               htmlFor="routine-name-input"
-              className="block text-xs font-mono text-slate-400 mb-1"
+              className="block text-[11px] font-mono text-zinc-400 mb-1"
             >
               Routine Name
             </label>
@@ -419,14 +476,14 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
               value={routineName}
               onChange={(e) => setRoutineName(e.target.value)}
               placeholder="Morning Fleet Sweep"
-              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
             />
           </div>
 
           <div className="md:col-span-3">
             <label
               htmlFor="routine-cron-input"
-              className="block text-xs font-mono text-slate-400 mb-1"
+              className="block text-[11px] font-mono text-zinc-400 mb-1"
             >
               Cron or Interval (every:Nm)
             </label>
@@ -438,14 +495,14 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
               value={cronExpression}
               onChange={(e) => setCronExpression(e.target.value)}
               placeholder="0 9 * * * or every:15m"
-              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm font-mono text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
             />
           </div>
 
           <div className="md:col-span-3">
             <label
               htmlFor="routine-category-select"
-              className="block text-xs font-mono text-slate-400 mb-1"
+              className="block text-[11px] font-mono text-zinc-400 mb-1"
             >
               Category Filter
             </label>
@@ -454,7 +511,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
               data-testid="routine-category-select"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value as RoutineCategoryFilter)}
-              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
+              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
             >
               <option value="all">All Categories</option>
               <option value="maintainer">Maintainer Only</option>
@@ -463,8 +520,8 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
             </select>
           </div>
 
-          <div className="md:col-span-2 flex items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+          <div className="md:col-span-2 flex items-center gap-2 h-10">
+            <label className="inline-flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
               <input
                 type="checkbox"
                 data-testid="routine-enabled-checkbox"
@@ -477,7 +534,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
               type="submit"
               data-testid="create-routine-submit"
               disabled={creatingRoutine}
-              className="ml-auto inline-flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="ml-auto inline-flex items-center gap-1 rounded-full bg-[#9B8CFF] px-3.5 h-10 text-xs font-semibold text-[#090A0D] hover:bg-[#B2A6FF] transition-colors disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" />
               Add
@@ -486,7 +543,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         </form>
 
         {routines.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs font-mono text-slate-500">
+          <div className="rounded-2xl border border-dashed border-white/[0.08] hatch-track p-6 text-center text-xs font-mono text-zinc-500">
             No scheduled routines configured yet. Create a cron or interval routine above.
           </div>
         ) : (
@@ -497,28 +554,28 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                 <div
                   key={routine.id}
                   data-testid={`routine-row-${routine.name}`}
-                  className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  className="rounded-2xl border border-white/[0.06] bg-[#0B0C10]/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
                 >
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-slate-100">{routine.name}</span>
-                      <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-cyan-300">
+                      <span className="font-semibold text-white">{routine.name}</span>
+                      <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-[#CFC7FF]">
                         {routine.cronExpression}
                       </span>
-                      <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
+                      <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-zinc-300">
                         filter: {routine.categoryFilter}
                       </span>
                       <span
-                        className={`rounded border px-2 py-0.5 font-mono ${
+                        className={`rounded-full border px-2.5 py-0.5 font-mono ${
                           routine.enabled
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                            : "border-slate-700 bg-slate-900 text-slate-400"
+                            ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200"
+                            : "border-white/10 bg-white/[0.04] text-zinc-400"
                         }`}
                       >
                         {routine.enabled ? "Active" : "Paused"}
                       </span>
                     </div>
-                    <div className="font-mono text-[11px] text-slate-500">
+                    <div className="font-mono text-[11px] text-zinc-500">
                       Last run: {formatTimestamp(routine.lastRunAt)} | Next run:{" "}
                       {formatTimestamp(routine.nextRunAt)}
                     </div>
@@ -530,7 +587,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                       data-testid={`run-routine-now-${routine.name}`}
                       disabled={runningChecker}
                       onClick={() => void handleRunChecker(routine.id)}
-                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/20 disabled:opacity-50"
                     >
                       <Play className="h-3 w-3" />
                       Run Now
@@ -540,7 +597,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                       data-testid={`toggle-routine-${routine.name}`}
                       disabled={isBusy}
                       onClick={() => void handleToggleRoutine(routine)}
-                      className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                      className="rounded-full border border-white/12 bg-[#14161C] px-3 py-1 text-xs text-zinc-200 hover:bg-white/[0.06] disabled:opacity-50"
                     >
                       {routine.enabled ? "Disable" : "Enable"}
                     </button>
@@ -550,7 +607,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                       disabled={isBusy}
                       onClick={() => void handleDeleteRoutine(routine.id)}
                       aria-label={`Delete routine ${routine.name}`}
-                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-400/10 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
                     >
                       <Trash2 className="h-3 w-3" />
                       Delete
@@ -564,18 +621,15 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       </section>
 
       {/* Checker Run History & Dispatch Queue Inspector */}
-      <section
-        data-testid="checker-runs-section"
-        className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3"
-      >
+      <section data-testid="checker-runs-section" className="rounded-3xl bento-card p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-100">
+          <h2 className="text-base font-semibold text-white">
             Checker Runs, Dispatch Queue & Sub-Agent Reports ({runs.length})
           </h2>
         </div>
 
         {runs.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs font-mono text-slate-500">
+          <div className="rounded-2xl border border-dashed border-white/[0.08] hatch-track p-8 text-center text-xs font-mono text-zinc-500">
             No Checker runs executed yet. Click "Run Checker Now" to dispatch sub-agents across
             enabled Fleet repos.
           </div>
@@ -587,77 +641,77 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                 <article
                   key={run.id}
                   data-testid={`checker-run-${run.id}`}
-                  className="rounded-lg border border-slate-800 bg-slate-950/75 overflow-hidden"
+                  className="rounded-2xl border border-white/[0.07] bg-[#0B0C10]/90 overflow-hidden"
                 >
                   <button
                     type="button"
                     onClick={() => setExpandedRunId(isExpanded ? null : run.id)}
-                    className="w-full px-4 py-3 text-left flex flex-wrap items-center justify-between gap-3 hover:bg-slate-900/70"
+                    className="w-full px-4 py-3.5 text-left flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.03] transition-colors"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       {isExpanded ? (
-                        <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                        <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
                       ) : (
-                        <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                        <ChevronRight className="h-4 w-4 text-zinc-400 shrink-0" />
                       )}
                       <span
-                        className={`rounded border px-2 py-0.5 text-[11px] font-mono uppercase ${
+                        className={`rounded-full border px-2.5 py-0.5 text-[10px] font-mono uppercase ${
                           run.status === "completed"
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                            ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200"
                             : run.status === "failed"
-                              ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                              : "border-cyan-500/40 bg-cyan-500/15 text-cyan-200"
+                              ? "border-rose-400/35 bg-rose-400/10 text-rose-200"
+                              : "border-[#9B8CFF]/40 bg-[#9B8CFF]/15 text-[#DAD3FF]"
                         }`}
                       >
                         {run.status}
                       </span>
-                      <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] font-mono text-slate-300">
+                      <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 text-[10px] font-mono text-zinc-300">
                         {run.triggerType}
                       </span>
-                      <span className="text-xs text-slate-200 truncate">
+                      <span className="text-xs text-zinc-200 truncate">
                         {run.summary || run.id}
                       </span>
                     </div>
-                    <div className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                    <div className="font-mono text-[11px] text-zinc-500 whitespace-nowrap">
                       {run.queueSnapshot.length} queued | {run.reports.length} reports |{" "}
                       {formatTimestamp(run.startedAt)}
                     </div>
                   </button>
 
                   {isExpanded && (
-                    <div className="border-t border-slate-800 p-4 space-y-4">
+                    <div className="border-t border-white/[0.06] p-4 space-y-4">
                       <div>
-                        <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-2">
+                        <h3 className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 mb-2">
                           Sub-Agent Dispatch Queue ({run.queueSnapshot.length})
                         </h3>
                         {run.queueSnapshot.length === 0 ? (
-                          <p className="text-xs text-slate-500">
+                          <p className="text-xs text-zinc-500">
                             No repositories queued in this run.
                           </p>
                         ) : (
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                             {run.queueSnapshot.map((item) => (
                               <div
                                 key={item.id}
-                                className="rounded border border-slate-800 bg-slate-900/70 p-2.5 text-xs space-y-1"
+                                className="rounded-xl border border-white/[0.06] bg-[#13151B] p-3 text-xs space-y-1.5"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-mono font-semibold text-slate-100">
+                                  <span className="font-mono font-semibold text-white">
                                     {item.repoSlug}
                                   </span>
                                   <div className="flex items-center gap-1.5">
                                     <CategoryBadge category={item.category} />
-                                    <span className="font-mono text-[11px] text-cyan-300">
+                                    <span className="font-mono text-[11px] text-[#CFC7FF]">
                                       {item.status}
                                     </span>
                                   </div>
                                 </div>
-                                <div className="text-slate-400 font-mono text-[11px]">
+                                <div className="text-zinc-400 font-mono text-[11px]">
                                   Bot: {item.assignedBotName} ({ROLE_LABELS[item.subAgentRole]}) |
                                   Issues: {item.inspectedIssues} | PRs: {item.inspectedPrs}
                                 </div>
                                 {item.summary && (
-                                  <div className="text-slate-300">{item.summary}</div>
+                                  <div className="text-zinc-300">{item.summary}</div>
                                 )}
                               </div>
                             ))}
@@ -666,11 +720,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                       </div>
 
                       <div>
-                        <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-2">
+                        <h3 className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 mb-2">
                           Sub-Agent Findings & Orchestrator Proposals ({run.reports.length})
                         </h3>
                         {run.reports.length === 0 ? (
-                          <p className="text-xs text-slate-500">
+                          <p className="text-xs text-zinc-500">
                             No actionable proposals generated in this run.
                           </p>
                         ) : (
@@ -678,14 +732,12 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                             {run.reports.map((report) => (
                               <div
                                 key={report.id}
-                                className="rounded border border-slate-800 bg-slate-900/70 p-2.5 text-xs space-y-1.5"
+                                className="rounded-xl border border-white/[0.06] bg-[#13151B] p-3 text-xs space-y-1.5"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <span className="font-semibold text-slate-100">
-                                      {report.title}
-                                    </span>
-                                    <span className="font-mono text-[11px] text-slate-400">
+                                    <span className="font-semibold text-white">{report.title}</span>
+                                    <span className="font-mono text-[11px] text-zinc-400">
                                       {report.repoSlug} ({report.sourceRef})
                                     </span>
                                   </div>
@@ -694,8 +746,8 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                                     <RiskTierBadge riskTier={report.riskTier} />
                                   </div>
                                 </div>
-                                <p className="text-slate-300">{report.proposedAction}</p>
-                                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
+                                <p className="text-zinc-300">{report.proposedAction}</p>
+                                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-400">
                                   <span>Bot: {report.botName}</span>
                                   <span>Action: {report.actionType}</span>
                                   <span>

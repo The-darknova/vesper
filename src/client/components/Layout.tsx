@@ -1,11 +1,8 @@
 import {
   Activity,
-  Bot,
-  Cpu,
   FolderGit2,
   KanbanSquare,
   LayoutDashboard,
-  Radio,
   ShieldAlert,
   Workflow,
 } from "lucide-react";
@@ -14,6 +11,7 @@ import type { OverviewKpis } from "../../shared/api.js";
 import type {
   AttributionRule,
   BotRole,
+  BotStatus,
   RepoCategory,
   RiskTier,
   TaskStatus,
@@ -25,7 +23,6 @@ export type AppRoute = "/" | "/fleet" | "/orchestration" | "/kanban";
 interface NavItem {
   path: AppRoute;
   label: string;
-  subtitle: string;
   testId: string;
   icon: typeof LayoutDashboard;
 }
@@ -34,28 +31,24 @@ const NAV_ITEMS: NavItem[] = [
   {
     path: "/",
     label: "Overview",
-    subtitle: "Telemetry & Matrix",
     testId: "nav-overview",
     icon: LayoutDashboard,
   },
   {
     path: "/fleet",
     label: "Fleet",
-    subtitle: "Repos & Rules",
     testId: "nav-fleet",
     icon: FolderGit2,
   },
   {
     path: "/orchestration",
     label: "Orchestration",
-    subtitle: "Bots & Routines",
     testId: "nav-orchestration",
     icon: Workflow,
   },
   {
     path: "/kanban",
     label: "Kanban",
-    subtitle: "HITL Gate Board",
     testId: "nav-kanban",
     icon: KanbanSquare,
   },
@@ -119,15 +112,74 @@ export const ROLE_LABELS: Record<BotRole, string> = {
   conflict_resolver: "Conflict Resolver",
 };
 
+function getBotInitials(name: string): string {
+  const parts = name.split(/[-_\s]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]?.[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+  }
+  return name.slice(0, 2).toUpperCase();
+}
+
+const AVATAR_TONES = [
+  "from-violet-500/30 to-indigo-500/20 text-violet-200 border-violet-400/30",
+  "from-emerald-500/25 to-teal-500/20 text-emerald-200 border-emerald-400/30",
+  "from-sky-500/25 to-blue-500/20 text-sky-200 border-sky-400/30",
+  "from-amber-500/25 to-orange-500/20 text-amber-200 border-amber-400/30",
+  "from-rose-500/25 to-pink-500/20 text-rose-200 border-rose-400/30",
+];
+
+export function BotAvatar({
+  name,
+  status,
+  size = "sm",
+}: {
+  name: string;
+  status?: BotStatus;
+  size?: "xs" | "sm" | "md";
+}) {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) % AVATAR_TONES.length;
+  }
+  const tone = AVATAR_TONES[Math.abs(hash)] ?? AVATAR_TONES[0];
+  const sizeClass =
+    size === "xs"
+      ? "h-6 w-6 text-[9px]"
+      : size === "md"
+        ? "h-9 w-9 text-xs"
+        : "h-7 w-7 text-[10px]";
+  const dotClass =
+    status === "running"
+      ? "bg-emerald-400 animate-pulse"
+      : status === "error"
+        ? "bg-rose-400"
+        : "bg-zinc-500";
+
+  return (
+    <span className="relative inline-flex shrink-0">
+      <span
+        className={`inline-flex items-center justify-center rounded-full border bg-gradient-to-br font-mono font-semibold ${sizeClass} ${tone}`}
+      >
+        {getBotInitials(name)}
+      </span>
+      {status && (
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#111216] ${dotClass}`}
+        />
+      )}
+    </span>
+  );
+}
+
 export function CategoryBadge({ category }: { category: RepoCategory }) {
   const styles: Record<RepoCategory, string> = {
-    maintainer: "border-cyan-500/40 bg-cyan-500/10 text-cyan-300",
-    collaborator: "border-indigo-500/40 bg-indigo-500/10 text-indigo-300",
-    contributor: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+    maintainer: "border-sky-400/30 bg-sky-400/10 text-sky-200",
+    collaborator: "border-[#9B8CFF]/35 bg-[#9B8CFF]/12 text-[#CFC7FF]",
+    contributor: "border-amber-400/30 bg-amber-400/10 text-amber-200",
   };
   return (
     <span
-      className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-medium tracking-wide ${styles[category]}`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium tracking-wide whitespace-nowrap ${styles[category]}`}
     >
       {CATEGORY_LABELS[category]}
     </span>
@@ -138,21 +190,21 @@ export function RiskTierBadge({ riskTier }: { riskTier: RiskTier }) {
   const map: Record<RiskTier, { label: string; style: string }> = {
     safe_internal: {
       label: "Safe Internal",
-      style: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+      style: "border-emerald-400/30 bg-emerald-400/10 text-emerald-200",
     },
     safe_validated_merge: {
       label: "Validated Merge",
-      style: "border-teal-500/40 bg-teal-500/10 text-teal-300",
+      style: "border-teal-400/30 bg-teal-400/10 text-teal-200",
     },
     external_public_action: {
       label: "External Public Action",
-      style: "border-orange-500/40 bg-orange-500/10 text-orange-300",
+      style: "border-orange-400/30 bg-orange-400/10 text-orange-200",
     },
   };
   const info = map[riskTier];
   return (
     <span
-      className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-medium ${info.style}`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${info.style}`}
     >
       {info.label}
     </span>
@@ -163,40 +215,64 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
   const map: Record<TaskStatus, { label: string; style: string }> = {
     queued_for_approval: {
       label: "Queued for Approval",
-      style: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+      style: "border-sky-400/30 bg-sky-400/10 text-sky-200",
     },
     replanning: {
       label: "Replanning",
-      style: "border-violet-500/40 bg-violet-500/10 text-violet-300",
+      style: "border-[#9B8CFF]/40 bg-[#9B8CFF]/15 text-[#DAD3FF]",
     },
     approved_dispatched: {
       label: "Dispatched",
-      style: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+      style: "border-indigo-400/35 bg-indigo-400/15 text-indigo-200",
     },
     auditing: {
       label: "Auditing",
-      style: "border-indigo-500/40 bg-indigo-500/15 text-indigo-200",
+      style: "border-violet-400/35 bg-violet-400/15 text-violet-200",
     },
     waiting_for_approval: {
       label: "Waiting for Approval",
-      style: "border-amber-500/50 bg-amber-500/15 text-amber-300",
+      style: "border-amber-400/40 bg-amber-400/12 text-amber-200",
     },
     done: {
       label: "Done",
-      style: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+      style: "border-emerald-400/35 bg-emerald-400/12 text-emerald-200",
     },
     rejected: {
       label: "Rejected",
-      style: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+      style: "border-rose-400/35 bg-rose-400/12 text-rose-200",
     },
   };
   const item = map[status];
   return (
     <span
-      className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-medium ${item.style}`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${item.style}`}
     >
       {item.label}
     </span>
+  );
+}
+
+function VesperLogoMark() {
+  return (
+    <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-[#9B8CFF]/25 via-[#171920] to-emerald-400/20 border border-white/10 flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]">
+      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
+        <path
+          d="M4.5 6.5L12 19L19.5 6.5"
+          stroke="url(#vesper-v-grad)"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="12" cy="7.5" r="2.2" fill="#34D399" />
+        <defs>
+          <linearGradient id="vesper-v-grad" x1="4.5" y1="6.5" x2="19.5" y2="19">
+            <stop stopColor="#CFC7FF" />
+            <stop offset="0.55" stopColor="#9B8CFF" />
+            <stop offset="1" stopColor="#34D399" />
+          </linearGradient>
+        </defs>
+      </svg>
+    </div>
   );
 }
 
@@ -224,194 +300,157 @@ export function Layout({
     connected: {
       label: "SSE Live",
       dotClass: "bg-emerald-400 animate-pulse",
-      badgeClass: "border-emerald-500/40 bg-emerald-950/60 text-emerald-300",
+      badgeClass: "border-emerald-400/30 bg-emerald-400/10 text-emerald-200",
     },
     reconnecting: {
       label: "SSE Reconnecting",
       dotClass: "bg-amber-400 animate-pulse",
-      badgeClass: "border-amber-500/40 bg-amber-950/60 text-amber-300",
+      badgeClass: "border-amber-400/30 bg-amber-400/10 text-amber-200",
     },
     disconnected: {
       label: "SSE Offline",
       dotClass: "bg-rose-400",
-      badgeClass: "border-rose-500/40 bg-rose-950/60 text-rose-300",
+      badgeClass: "border-rose-400/30 bg-rose-400/10 text-rose-200",
     },
   };
 
   const sseUi = sseConfig[sseStatus];
 
   return (
-    <div className="min-h-screen bg-[#060911] text-slate-100 flex flex-col lg:flex-row">
-      {/* Persistent Industrial Control Sidebar */}
-      <aside className="w-full lg:w-64 lg:shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800/90 bg-slate-950/95 flex flex-col justify-between">
-        <div>
-          <div className="px-5 py-4 border-b border-slate-800/90 flex items-center justify-between lg:justify-start gap-3">
-            <div className="flex items-center gap-3">
-              <div className="h-9 w-9 rounded-lg bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-300">
-                <Cpu className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="text-sm font-bold tracking-wider uppercase text-slate-100">
-                  Vesper
+    <div className="min-h-screen obsidian-canvas text-zinc-100 flex flex-col">
+      {/* Floating Obsidian Pill Header (NexusX + Solis inspired) */}
+      <div className="sticky top-0 z-30 px-3 sm:px-6 pt-3 pb-2">
+        <header className="mx-auto max-w-[1440px] rounded-2xl border border-white/[0.08] bg-[#111216]/88 backdrop-blur-xl px-3 sm:px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.06)]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Brand */}
+            <a
+              href="/"
+              onClick={(event) => {
+                if (
+                  event.defaultPrevented ||
+                  event.metaKey ||
+                  event.ctrlKey ||
+                  event.shiftKey ||
+                  event.altKey ||
+                  event.button !== 0
+                ) {
+                  return;
+                }
+                event.preventDefault();
+                onNavigate("/");
+              }}
+              className="flex items-center gap-2.5 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9B8CFF] rounded-xl"
+            >
+              <VesperLogoMark />
+              <div className="leading-tight">
+                <div className="text-sm font-bold tracking-tight text-white">Vesper</div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                  Control Room
                 </div>
-                <div className="text-[11px] font-mono text-slate-400">HITL Agent Control Room</div>
               </div>
-            </div>
-            <div
-              data-testid="sse-status-badge-mobile"
-              className={`lg:hidden inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-mono ${sseUi.badgeClass}`}
-            >
-              <span className={`h-2 w-2 rounded-full ${sseUi.dotClass}`} />
-              <span>{sseUi.label}</span>
-            </div>
-          </div>
+            </a>
 
-          <nav
-            aria-label="Primary navigation"
-            className="p-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1.5"
-          >
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const isActive = currentRoute === item.path;
-              return (
-                <a
-                  key={item.path}
-                  href={item.path}
-                  data-testid={item.testId}
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={(event) => {
-                    if (
-                      event.defaultPrevented ||
-                      event.metaKey ||
-                      event.ctrlKey ||
-                      event.shiftKey ||
-                      event.altKey ||
-                      event.button !== 0
-                    ) {
-                      return;
-                    }
-                    event.preventDefault();
-                    onNavigate(item.path);
-                  }}
-                  className={`group flex items-center gap-3 rounded-lg px-3 py-2.5 border transition-colors ${
-                    isActive
-                      ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-100"
-                      : "bg-transparent border-transparent text-slate-400 hover:bg-slate-900/90 hover:border-slate-800 hover:text-slate-100"
-                  }`}
-                >
-                  <Icon
-                    className={`h-4 w-4 shrink-0 ${
-                      isActive ? "text-cyan-300" : "text-slate-500 group-hover:text-slate-300"
+            {/* Center Floating Pill Nav */}
+            <nav
+              aria-label="Primary navigation"
+              className="flex items-center gap-1 rounded-full border border-white/[0.07] bg-[#0B0C10]/90 p-1 overflow-x-auto max-w-full"
+            >
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive = currentRoute === item.path;
+                return (
+                  <a
+                    key={item.path}
+                    href={item.path}
+                    data-testid={item.testId}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey ||
+                        event.button !== 0
+                      ) {
+                        return;
+                      }
+                      event.preventDefault();
+                      onNavigate(item.path);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9B8CFF] ${
+                      isActive
+                        ? "bg-white text-[#090A0D] font-semibold shadow-[0_2px_14px_rgba(255,255,255,0.18)]"
+                        : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
                     }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold leading-tight">{item.label}</div>
-                    <div className="text-[11px] text-slate-400 truncate hidden lg:block">
-                      {item.subtitle}
-                    </div>
-                  </div>
-                </a>
-              );
-            })}
-          </nav>
-        </div>
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{item.label}</span>
+                  </a>
+                );
+              })}
+            </nav>
 
-        {/* Global Quick Summary in Sidebar Footer */}
-        <div className="hidden lg:block p-4 border-t border-slate-800/90 space-y-3">
-          <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
-            Fleet Pulse
-          </div>
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div className="rounded-md border border-slate-800 bg-slate-900/70 p-2">
-              <div className="flex items-center gap-1 text-slate-400">
-                <Bot className="h-3.5 w-3.5 text-cyan-400" />
-                <span>Bots</span>
-              </div>
-              <div className="mt-1 font-mono font-semibold text-slate-100 tabular-nums">
-                {kpis ? `${kpis.activeBotsCount} run / ${kpis.idleBotsCount} idle` : "--"}
-              </div>
-            </div>
-            <div className="rounded-md border border-slate-800 bg-slate-900/70 p-2">
-              <div className="flex items-center gap-1 text-slate-400">
-                <Activity className="h-3.5 w-3.5 text-amber-400" />
-                <span>HITL Gate</span>
-              </div>
-              <div className="mt-1 font-mono font-semibold text-slate-100 tabular-nums">
-                {kpis ? `${kpis.queuedApprovalCount} Q / ${kpis.waitingApprovalCount} W` : "--"}
-              </div>
-            </div>
-            <div className="rounded-md border border-slate-800 bg-slate-900/70 p-2">
-              <div className="flex items-center gap-1 text-slate-400">
-                <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
-                <span>Repos</span>
-              </div>
-              <div className="mt-1 font-mono font-semibold text-slate-100 tabular-nums">
-                {kpis ? kpis.totalReposCount : "--"}
-              </div>
-            </div>
-            <div className="rounded-md border border-slate-800 bg-slate-900/70 p-2">
-              <div className="flex items-center gap-1 text-slate-400">
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-                <span>Guards</span>
-              </div>
-              <div className="mt-1 font-mono font-semibold text-slate-100 tabular-nums">
-                {kpis ? kpis.policyBlocksCount : "--"}
-              </div>
-            </div>
-          </div>
-          <div className="text-[11px] font-mono text-slate-500">
-            Last event: {lastEventAt ? formatTimestamp(lastEventAt) : "Awaiting stream"}
-          </div>
-        </div>
-      </aside>
+            {/* Right Status & Quick Telemetry */}
+            <div className="flex items-center gap-2 shrink-0">
+              {kpis && (
+                <div
+                  data-testid="global-quick-summary"
+                  className="hidden xl:flex items-center gap-2 rounded-full border border-white/[0.07] bg-[#0B0C10]/80 px-3 py-1.5 text-[11px] font-mono text-zinc-400 tabular-nums"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <Activity className="h-3 w-3 text-emerald-400" />
+                    <strong className="text-zinc-100">{kpis.activeBotsCount}</strong> run
+                  </span>
+                  <span className="text-zinc-700">|</span>
+                  <span>
+                    <strong className="text-zinc-200">{kpis.idleBotsCount}</strong> idle
+                  </span>
+                  <span className="text-zinc-700">|</span>
+                  <span>
+                    <strong className="text-sky-300">{kpis.queuedApprovalCount}</strong> Q
+                  </span>
+                  <span className="text-zinc-700">|</span>
+                  <span>
+                    <strong className="text-amber-300">{kpis.waitingApprovalCount}</strong> W
+                  </span>
+                  <span className="text-zinc-700">|</span>
+                  <span>
+                    <strong className="text-emerald-300">{kpis.doneCount}</strong> done
+                  </span>
+                  {kpis.policyBlocksCount > 0 && (
+                    <>
+                      <span className="text-zinc-700">|</span>
+                      <span className="inline-flex items-center gap-1 text-rose-300">
+                        <ShieldAlert className="h-3 w-3" />
+                        {kpis.policyBlocksCount}
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
 
-      {/* Main Content Shell */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-20 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs font-mono text-slate-300">
-              <Radio className="h-3.5 w-3.5 text-cyan-400" />
-              <span>LOCAL CONTROL PLANE</span>
-            </span>
-            {kpis && (
               <div
-                data-testid="global-quick-summary"
-                className="hidden sm:flex items-center gap-3 text-xs font-mono text-slate-400 tabular-nums"
+                data-testid="sse-status-badge"
+                title={
+                  lastEventAt
+                    ? `Last event: ${formatTimestamp(lastEventAt)}`
+                    : "Awaiting live stream"
+                }
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-mono ${sseUi.badgeClass}`}
               >
-                <span>
-                  Active: <strong className="text-cyan-300">{kpis.activeBotsCount}</strong>
-                </span>
-                <span>
-                  Idle: <strong className="text-slate-200">{kpis.idleBotsCount}</strong>
-                </span>
-                <span>
-                  Queued: <strong className="text-sky-300">{kpis.queuedApprovalCount}</strong>
-                </span>
-                <span>
-                  Waiting: <strong className="text-amber-300">{kpis.waitingApprovalCount}</strong>
-                </span>
-                <span>
-                  Done: <strong className="text-emerald-300">{kpis.doneCount}</strong>
-                </span>
+                <span className={`h-2 w-2 rounded-full ${sseUi.dotClass}`} />
+                <span>{sseUi.label}</span>
               </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3">
-            <div
-              data-testid="sse-status-badge"
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-mono ${sseUi.badgeClass}`}
-            >
-              <span className={`h-2 w-2 rounded-full ${sseUi.dotClass}`} />
-              <span>{sseUi.label}</span>
             </div>
           </div>
         </header>
-
-        <main className="flex-1 control-grid-bg p-4 sm:p-6">
-          <div className="mx-auto max-w-7xl space-y-6">{children}</div>
-        </main>
       </div>
+
+      {/* Main Content */}
+      <main className="flex-1 px-3 sm:px-6 pb-8 pt-2">
+        <div className="mx-auto max-w-[1440px] space-y-5">{children}</div>
+      </main>
     </div>
   );
 }

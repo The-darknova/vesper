@@ -19,6 +19,23 @@ make dev
 
 - API server runs on `http://127.0.0.1:3001` (`PORT`).
 - Vite UI dev server runs on `http://localhost:5173` (proxying `/api` to `127.0.0.1:3001`).
+- Managed repositories are cloned inside `VESPER_REPOS_DIR` (default `./data/repos`, supporting relative paths, absolute paths, and `~/...`; layout: `<VESPER_REPOS_DIR>/<owner>/<name>`). `VESPER_WORKSPACES_DIR` is still accepted as a fallback alias.
+
+## Local User Service (`systemd --user`)
+
+Run Vesper as your own unprivileged user (never root) so it inherits your SSH agent, `gh` auth, and Git config:
+
+```bash
+make install-service
+systemctl --user enable --now vesper
+journalctl --user -u vesper -f
+```
+
+- Env config: `~/.config/vesper/env` (`chmod 600`; precedence: process env -> `VESPER_ENV_FILE` -> `./.env` -> `~/.config/vesper/env`).
+- SQLite DB: `~/.local/share/vesper/vesper.db` (`~/` expanded automatically).
+- Managed repos: `~/vesper-repos/<owner>/<name>` (optional immediate remote clone via the **Clone now** toggle on Fleet).
+- Git identity: commits inherit your `~/.gitconfig` `user.name`/`user.email` unless `VESPER_GIT_AUTHOR_NAME`/`VESPER_GIT_AUTHOR_EMAIL` are set (falling back to `Vesper <vesper@local>` only when unset).
+- Uninstall (preserves config, DB, and repos): `make uninstall-service`.
 
 ## Verification
 

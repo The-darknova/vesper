@@ -141,12 +141,30 @@ function computeChecksPassing(raw: RawRecord): boolean {
     const rec = check as RawRecord;
     const conclusion = typeof rec.conclusion === "string" ? rec.conclusion.toUpperCase() : "";
     const state = typeof rec.state === "string" ? rec.state.toUpperCase() : "";
+    const status = typeof rec.status === "string" ? rec.status.toUpperCase() : "";
     if (
       conclusion === "FAILURE" ||
       conclusion === "CANCELLED" ||
       conclusion === "TIMED_OUT" ||
+      conclusion === "ACTION_REQUIRED" ||
+      conclusion === "STARTUP_FAILURE" ||
+      conclusion === "STALE" ||
       state === "FAILURE" ||
       state === "ERROR"
+    ) {
+      return false;
+    }
+    const isPassingConclusion =
+      conclusion === "SUCCESS" || conclusion === "NEUTRAL" || conclusion === "SKIPPED";
+    if (
+      !isPassingConclusion &&
+      (status === "IN_PROGRESS" ||
+        status === "QUEUED" ||
+        status === "WAITING" ||
+        status === "REQUESTED" ||
+        status === "PENDING" ||
+        state === "PENDING" ||
+        state === "EXPECTED")
     ) {
       return false;
     }

@@ -297,6 +297,15 @@ export class RepositoriesRepository {
     return row ? mapRepository(row) : null;
   }
 
+  getBySlug(owner: string, name: string): Repository | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM repositories WHERE LOWER(owner) = LOWER(?) AND LOWER(name) = LOWER(?) LIMIT 1",
+      )
+      .get(owner, name) as RepositoryRow | undefined;
+    return row ? mapRepository(row) : null;
+  }
+
   create(input: CreateRepositoryInput): Repository {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
@@ -676,6 +685,25 @@ export class CheckerRunsRepository {
     return row !== undefined;
   }
 
+  createIfNotRunning(input: CreateCheckerRunInput): CheckerRun | null {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const running = this.db
+        .prepare("SELECT 1 AS found FROM checker_runs WHERE status = 'running' LIMIT 1")
+        .get() as { found: number } | undefined;
+      if (running !== undefined) {
+        this.db.exec("ROLLBACK;");
+        return null;
+      }
+      const created = this.create(input);
+      this.db.exec("COMMIT;");
+      return created;
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
   create(input: CreateCheckerRunInput): CheckerRun {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
@@ -940,19 +968,51 @@ export class KanbanTasksRepository {
     return this.getById(id);
   }
 
-  appendComment(id: string, author: TaskComment["author"], body: string): KanbanTask | null {
-    const existing = this.getById(id);
-    if (!existing) return null;
+  transitionStatus(
+    id: string,
+    allowedFromStatuses: TaskStatus[],
+    patch: UpdateKanbanTaskInput,
+  ): KanbanTask | null {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.getById(id);
+      if (!existing || !allowedFromStatuses.includes(existing.status)) {
+        this.db.exec("ROLLBACK;");
+        return null;
+      }
+      const updated = this.update(id, patch);
+      this.db.exec("COMMIT;");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
 
-    const comment: TaskComment = {
-      id: randomUUID(),
-      author,
-      body,
-      createdAt: new Date().toISOString(),
-    };
-    return this.update(id, {
-      comments: [...existing.comments, comment],
-    });
+  appendComment(id: string, author: TaskComment["author"], body: string): KanbanTask | null {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.getById(id);
+      if (!existing) {
+        this.db.exec("ROLLBACK;");
+        return null;
+      }
+
+      const comment: TaskComment = {
+        id: randomUUID(),
+        author,
+        body,
+        createdAt: new Date().toISOString(),
+      };
+      const updated = this.update(id, {
+        comments: [...existing.comments, comment],
+      });
+      this.db.exec("COMMIT;");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
   }
 }
 

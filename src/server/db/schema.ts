@@ -135,4 +135,5 @@ CREATE INDEX IF NOT EXISTS idx_checker_runs_status ON checker_runs(status);
 CREATE INDEX IF NOT EXISTS idx_activity_events_created_at ON activity_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_events_bot_id ON activity_events(bot_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_repo_id ON activity_events(repo_id);
+CREATE INDEX IF NOT EXISTS idx_activity_events_event_type ON activity_events(event_type);
 `;

@@ -11,9 +11,10 @@ import type {
 } from "./types.js";
 
 export interface HealthResponse {
-  ok: true;
+  ok: boolean;
   dbReady: boolean;
   schedulerRunning: boolean;
+  reposDir: string;
   timestamp: string;
 }
 
@@ -76,6 +77,7 @@ export interface CreateRepoRequest {
   attributionRule?: AttributionRule;
   enabled?: boolean;
   defaultBranch?: string;
+  cloneNow?: boolean;
 }
 
 export interface UpdateRepoRequest {

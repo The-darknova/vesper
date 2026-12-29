@@ -5,7 +5,8 @@ import { Hono } from "hono";
 import type { CreateRepoRequest, DeleteRepoResponse, UpdateRepoRequest } from "../../shared/api.js";
 import type { CategoryPolicyEngine, GitAdapter } from "../../shared/contracts.js";
 import type { AttributionRule, RepoCategory } from "../../shared/types.js";
-import { parseRepoUrl } from "../../shared/validation.js";
+import { parseRepoUrl, validateBranchName } from "../../shared/validation.js";
+import { isManagedRepoPath, resolveRepoCheckoutPath } from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
 import type { TelemetryService } from "../engine/telemetry.js";
 
@@ -22,7 +23,7 @@ export interface FleetRouteDeps {
   git: GitAdapter;
   policy: CategoryPolicyEngine;
   telemetry: TelemetryService;
-  workspacesDir: string;
+  reposDir: string;
 }
 
 async function isDirectory(targetPath: string): Promise<boolean> {
@@ -78,26 +79,55 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: "Invalid attributionRule." }, 400);
     }
 
-    if (body.defaultBranch !== undefined && typeof body.defaultBranch !== "string") {
-      return c.json({ error: "defaultBranch must be a string." }, 400);
+    let defaultBranch = "main";
+    if (body.defaultBranch !== undefined) {
+      if (typeof body.defaultBranch !== "string") {
+        return c.json({ error: "defaultBranch must be a string." }, 400);
+      }
+      const branchCheck = validateBranchName(body.defaultBranch);
+      if (!branchCheck.ok) {
+        return c.json({ error: branchCheck.error }, 400);
+      }
+      defaultBranch = branchCheck.value;
     }
 
     if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
       return c.json({ error: "enabled must be a boolean." }, 400);
     }
 
+    if (body.cloneNow !== undefined && typeof body.cloneNow !== "boolean") {
+      return c.json({ error: "cloneNow must be a boolean." }, 400);
+    }
+
+    const existingDup =
+      deps.repos.repos.getByUrl(parsedUrl.value.normalizedUrl) ??
+      deps.repos.repos.getBySlug(parsedUrl.value.owner, parsedUrl.value.name);
+    if (existingDup) {
+      return c.json(
+        {
+          error: `Repository ${parsedUrl.value.slug} is already registered.`,
+          code: "REPO_DUPLICATE",
+        },
+        409,
+      );
+    }
+
     const repoId = randomUUID();
-    const defaultBranch = body.defaultBranch?.trim() || "main";
     let localPath: string | null = null;
     let inspectionTarget = parsedUrl.value.slug;
 
+    const targetPath = resolveRepoCheckoutPath(
+      deps.reposDir,
+      parsedUrl.value.owner,
+      parsedUrl.value.name,
+    );
+
     if (parsedUrl.value.isLocal) {
       const candidatePath = parsedUrl.value.normalizedUrl;
-      const workspacePath = path.resolve(deps.workspacesDir, repoId);
       try {
         const cloneResult = await deps.git.ensureClone(
           parsedUrl.value.normalizedUrl,
-          workspacePath,
+          targetPath,
           defaultBranch,
         );
         localPath = cloneResult.repoPath;
@@ -107,6 +137,25 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
           localPath = candidatePath;
           inspectionTarget = candidatePath;
         }
+      }
+    } else if (body.cloneNow === true) {
+      try {
+        const cloneResult = await deps.git.ensureClone(
+          parsedUrl.value.normalizedUrl,
+          targetPath,
+          defaultBranch,
+        );
+        localPath = cloneResult.repoPath;
+        inspectionTarget = cloneResult.repoPath;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        return c.json(
+          {
+            error: `Failed to clone ${parsedUrl.value.slug} into ${targetPath}: ${errMsg}`,
+            code: "REPO_CLONE_FAILED",
+          },
+          422,
+        );
       }
     }
 
@@ -191,8 +240,16 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: "guidelinesSummary must be a string." }, 400);
     }
 
-    if (body.defaultBranch !== undefined && typeof body.defaultBranch !== "string") {
-      return c.json({ error: "defaultBranch must be a string." }, 400);
+    let nextDefaultBranch: string | undefined;
+    if (body.defaultBranch !== undefined) {
+      if (typeof body.defaultBranch !== "string") {
+        return c.json({ error: "defaultBranch must be a string." }, 400);
+      }
+      const branchCheck = validateBranchName(body.defaultBranch);
+      if (!branchCheck.ok) {
+        return c.json({ error: branchCheck.error }, 400);
+      }
+      nextDefaultBranch = branchCheck.value;
     }
 
     const updated = deps.repos.repos.update(id, {
@@ -200,7 +257,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       attributionRule: body.attributionRule,
       enabled: body.enabled,
       guidelinesSummary: body.guidelinesSummary,
-      defaultBranch: body.defaultBranch?.trim() || undefined,
+      defaultBranch: nextDefaultBranch,
     });
 
     if (!updated) {
@@ -218,7 +275,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
     return c.json(updated);
   });
 
-  router.delete("/repos/:id", (c) => {
+  router.delete("/repos/:id", async (c) => {
     const id = c.req.param("id");
     const existing = deps.repos.repos.getById(id);
     if (!existing) {
@@ -244,6 +301,20 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: `Repository not found: ${id}` }, 404);
     }
 
+    if (existing.localPath && isManagedRepoPath(deps.reposDir, existing.localPath)) {
+      const resolvedLocalPath = path.resolve(existing.localPath);
+      const reposRoot = path.resolve(deps.reposDir);
+      try {
+        await fs.rm(resolvedLocalPath, { recursive: true, force: true });
+        const ownerDir = path.dirname(resolvedLocalPath);
+        if (ownerDir !== reposRoot && ownerDir.startsWith(`${reposRoot}${path.sep}`)) {
+          await fs.rmdir(ownerDir).catch(() => {});
+        }
+      } catch {
+        // Best-effort workspace cleanup after DB deletion.
+      }
+    }
+
     deps.telemetry.emitActivity({
       eventType: "repo_deleted",
       status: "info",
@@ -266,17 +337,17 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
     let localPath = existing.localPath;
     const parsedUrl = parseRepoUrl(existing.url);
 
-    if (!localPath && parsedUrl.ok && parsedUrl.value.isLocal) {
-      const workspacePath = path.resolve(deps.workspacesDir, existing.id);
+    if (!localPath && parsedUrl.ok) {
+      const targetPath = resolveRepoCheckoutPath(deps.reposDir, existing.owner, existing.name);
       try {
         const cloneResult = await deps.git.ensureClone(
           existing.url,
-          workspacePath,
+          targetPath,
           existing.defaultBranch,
         );
         localPath = cloneResult.repoPath;
       } catch {
-        if (await isDirectory(parsedUrl.value.normalizedUrl)) {
+        if (parsedUrl.value.isLocal && (await isDirectory(parsedUrl.value.normalizedUrl))) {
           localPath = parsedUrl.value.normalizedUrl;
         }
       }

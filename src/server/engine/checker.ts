@@ -72,12 +72,15 @@ export class CheckerEngine {
     });
 
     const checkerBot = this.repos.bots.getByRole("checker");
-    const run = this.repos.checkerRuns.create({
+    const run = this.repos.checkerRuns.createIfNotRunning({
       routineId,
       triggerType,
       status: "running",
       summary: `Scanning ${targetRepos.length} enabled repository(s) (filter: ${categoryFilter}).`,
     });
+    if (!run) {
+      throw new CheckerConflictError();
+    }
 
     const queueSnapshot: CheckerQueueItem[] = targetRepos.map((repo) => {
       const role = defaultSubAgentRoleForCategory(repo.category);
@@ -289,10 +292,24 @@ export class CheckerEngine {
     const issues = (await this.gh.listIssues(repoSlug)).filter((issue) => issue.state === "OPEN");
     const prs = (await this.gh.listPrs(repoSlug)).filter((pr) => pr.state === "OPEN");
 
-    const issueDetails = await Promise.all(
-      issues.map((issue) => this.gh.viewIssue(repoSlug, issue.number)),
+    const issueResults = await mapWithConcurrency(issues, 4, async (issue) => {
+      try {
+        return await this.gh.viewIssue(repoSlug, issue.number);
+      } catch {
+        return null;
+      }
+    });
+    const prResults = await mapWithConcurrency(prs, 4, async (pr) => {
+      try {
+        return await this.gh.viewPr(repoSlug, pr.number);
+      } catch {
+        return null;
+      }
+    });
+    const issueDetails = issueResults.filter(
+      (item): item is NonNullable<typeof item> => item !== null,
     );
-    const prDetails = await Promise.all(prs.map((pr) => this.gh.viewPr(repoSlug, pr.number)));
+    const prDetails = prResults.filter((item): item is NonNullable<typeof item> => item !== null);
 
     queueItem.inspectedIssues = issueDetails.length;
     queueItem.inspectedPrs = prDetails.length;
@@ -418,4 +435,29 @@ export class CheckerEngine {
 
 function runTimestampSlug(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        const item = items[current];
+        if (item !== undefined) {
+          results[current] = await fn(item);
+        }
+      }
+    }),
+  );
+  return results;
 }

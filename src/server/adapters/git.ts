@@ -8,6 +8,8 @@ import type {
   GitConflictResult,
   SubprocessRunner,
 } from "../../shared/contracts.js";
+import { validateBranchName } from "../../shared/validation.js";
+import { resolveReposDir } from "../config/repos-dir.js";
 import { NodeSubprocessRunner } from "./process.js";
 
 export interface NodeGitAdapterOptions {
@@ -72,8 +74,7 @@ export class NodeGitAdapter implements GitAdapter {
   constructor(options: NodeGitAdapterOptions = {}) {
     this.runner = options.runner ?? new NodeSubprocessRunner();
     this.gitBin = options.gitBin ?? process.env.GIT_BIN ?? "git";
-    this.workspacesDir =
-      options.workspacesDir ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
+    this.workspacesDir = resolveReposDir(options.workspacesDir);
   }
 
   private async runGit(args: string[], cwd?: string) {
@@ -86,6 +87,17 @@ export class NodeGitAdapter implements GitAdapter {
   }
 
   async ensureClone(repoUrl: string, destPath: string, branch?: string): Promise<GitCloneResult> {
+    if (repoUrl.trim().startsWith("-")) {
+      throw new Error(`Invalid repository URL: '${repoUrl}' cannot start with '-'.`);
+    }
+    if (branch !== undefined) {
+      const branchCheck = validateBranchName(branch);
+      if (!branchCheck.ok) {
+        throw new Error(branchCheck.error);
+      }
+      branch = branchCheck.value;
+    }
+
     const resolvedDest = path.resolve(destPath);
     const gitDir = path.join(resolvedDest, ".git");
     const alreadyCloned = await pathExists(gitDir);
@@ -115,14 +127,14 @@ export class NodeGitAdapter implements GitAdapter {
 
     await fs.mkdir(path.dirname(resolvedDest), { recursive: true });
     const cloneArgs = branch
-      ? ["clone", "--branch", branch, repoUrl, resolvedDest]
-      : ["clone", repoUrl, resolvedDest];
+      ? ["clone", "--branch", branch, "--", repoUrl, resolvedDest]
+      : ["clone", "--", repoUrl, resolvedDest];
 
     let cloneRes = await this.runGit(cloneArgs);
     if (cloneRes.exitCode !== 0 && branch) {
       // Retry without --branch in case the remote's default branch differs or repo is empty.
       await fs.rm(resolvedDest, { recursive: true, force: true });
-      cloneRes = await this.runGit(["clone", repoUrl, resolvedDest]);
+      cloneRes = await this.runGit(["clone", "--", repoUrl, resolvedDest]);
       if (cloneRes.exitCode === 0) {
         await this.runGit(["checkout", "-B", branch], resolvedDest);
       }
@@ -159,6 +171,7 @@ export class NodeGitAdapter implements GitAdapter {
     filenames: string[],
   ): Promise<Record<string, string | null>> {
     const resolvedRoot = path.resolve(repoPath);
+    const realRoot = await fs.realpath(resolvedRoot).catch(() => resolvedRoot);
     const result: Record<string, string | null> = {};
 
     for (const filename of filenames) {
@@ -171,12 +184,19 @@ export class NodeGitAdapter implements GitAdapter {
       }
 
       try {
-        const stat = await fs.stat(targetPath);
+        const realTarget = await fs.realpath(targetPath);
+        const isRealInsideRoot =
+          realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`);
+        if (!isRealInsideRoot) {
+          result[filename] = null;
+          continue;
+        }
+        const stat = await fs.stat(realTarget);
         if (!stat.isFile()) {
           result[filename] = null;
           continue;
         }
-        result[filename] = await fs.readFile(targetPath, "utf8");
+        result[filename] = await fs.readFile(realTarget, "utf8");
       } catch {
         result[filename] = null;
       }
@@ -190,23 +210,29 @@ export class NodeGitAdapter implements GitAdapter {
     branchName: string,
     create = false,
   ): Promise<{ ok: boolean; branch: string; stderr: string }> {
+    const validated = validateBranchName(branchName);
+    if (!validated.ok) {
+      return { ok: false, branch: branchName, stderr: validated.error };
+    }
+    const safeBranch = validated.value;
+
     if (create) {
-      const createRes = await this.runGit(["checkout", "-b", branchName], repoPath);
+      const createRes = await this.runGit(["checkout", "-b", safeBranch], repoPath);
       if (createRes.exitCode === 0) {
-        return { ok: true, branch: branchName, stderr: createRes.stderr };
+        return { ok: true, branch: safeBranch, stderr: createRes.stderr };
       }
-      const fallbackRes = await this.runGit(["checkout", branchName], repoPath);
+      const fallbackRes = await this.runGit(["checkout", safeBranch], repoPath);
       return {
         ok: fallbackRes.exitCode === 0,
-        branch: branchName,
+        branch: safeBranch,
         stderr: fallbackRes.exitCode === 0 ? "" : createRes.stderr || fallbackRes.stderr,
       };
     }
 
-    const res = await this.runGit(["checkout", branchName], repoPath);
+    const res = await this.runGit(["checkout", safeBranch], repoPath);
     return {
       ok: res.exitCode === 0,
-      branch: branchName,
+      branch: safeBranch,
       stderr: res.stderr,
     };
   }
@@ -216,16 +242,27 @@ export class NodeGitAdapter implements GitAdapter {
     branchName: string,
     message: string,
   ): Promise<GitCommitPushResult> {
+    const validated = validateBranchName(branchName);
+    if (!validated.ok) {
+      return {
+        committed: false,
+        pushed: false,
+        commitSha: null,
+        message: validated.error,
+      };
+    }
+    const safeBranch = validated.value;
+
     const currentRes = await this.runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoPath);
     const currentBranch = currentRes.stdout.trim();
-    if (currentBranch !== branchName) {
-      const checkout = await this.checkoutBranch(repoPath, branchName, true);
+    if (currentBranch !== safeBranch) {
+      const checkout = await this.checkoutBranch(repoPath, safeBranch, true);
       if (!checkout.ok) {
         return {
           committed: false,
           pushed: false,
           commitSha: null,
-          message: `Failed to checkout branch ${branchName}: ${checkout.stderr.trim()}`,
+          message: `Failed to checkout branch ${safeBranch}: ${checkout.stderr.trim()}`,
         };
       }
     }
@@ -261,10 +298,29 @@ export class NodeGitAdapter implements GitAdapter {
       };
     }
 
-    const commitRes = await this.runGit(
-      ["-c", "user.name=Vesper", "-c", "user.email=vesper@local", "commit", "-m", message],
-      repoPath,
-    );
+    const identityArgs: string[] = [];
+    const envAuthorName = process.env.VESPER_GIT_AUTHOR_NAME?.trim();
+    const envAuthorEmail = process.env.VESPER_GIT_AUTHOR_EMAIL?.trim();
+
+    if (envAuthorName) {
+      identityArgs.push("-c", `user.name=${envAuthorName}`);
+    } else {
+      const nameRes = await this.runGit(["config", "--get", "user.name"], repoPath);
+      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
+        identityArgs.push("-c", "user.name=Vesper");
+      }
+    }
+
+    if (envAuthorEmail) {
+      identityArgs.push("-c", `user.email=${envAuthorEmail}`);
+    } else {
+      const emailRes = await this.runGit(["config", "--get", "user.email"], repoPath);
+      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
+        identityArgs.push("-c", "user.email=vesper@local");
+      }
+    }
+
+    const commitRes = await this.runGit([...identityArgs, "commit", "-m", message], repoPath);
     if (commitRes.exitCode !== 0) {
       return {
         committed: false,
@@ -277,7 +333,7 @@ export class NodeGitAdapter implements GitAdapter {
     const shaRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
     const commitSha = shaRes.exitCode === 0 ? shaRes.stdout.trim() : null;
 
-    const pushRes = await this.runGit(["push", "-u", "origin", branchName], repoPath);
+    const pushRes = await this.runGit(["push", "-u", "origin", safeBranch], repoPath);
     if (pushRes.exitCode !== 0) {
       return {
         committed: true,
@@ -295,13 +351,43 @@ export class NodeGitAdapter implements GitAdapter {
     };
   }
 
+  private async resolveRef(repoPath: string, ref: string): Promise<string> {
+    const localCheck = await this.runGit(["rev-parse", "--verify", "--quiet", ref], repoPath);
+    if (localCheck.exitCode === 0) {
+      return ref;
+    }
+    if (!ref.startsWith("origin/") && !ref.startsWith("refs/")) {
+      const remoteRef = `origin/${ref}`;
+      const remoteCheck = await this.runGit(
+        ["rev-parse", "--verify", "--quiet", remoteRef],
+        repoPath,
+      );
+      if (remoteCheck.exitCode === 0) {
+        return remoteRef;
+      }
+    }
+    return ref;
+  }
+
   async detectMergeConflicts(
     repoPath: string,
     baseBranch: string,
     headRef: string,
   ): Promise<GitConflictResult> {
+    const baseValid = validateBranchName(baseBranch);
+    if (!baseValid.ok) {
+      return { hasConflicts: false, conflictFiles: [], summary: baseValid.error };
+    }
+    const headValid = validateBranchName(headRef);
+    if (!headValid.ok) {
+      return { hasConflicts: false, conflictFiles: [], summary: headValid.error };
+    }
+
+    const resolvedBase = await this.resolveRef(repoPath, baseValid.value);
+    const resolvedHead = await this.resolveRef(repoPath, headValid.value);
+
     const res = await this.runGit(
-      ["merge-tree", "--write-tree", "--name-only", baseBranch, headRef],
+      ["merge-tree", "--write-tree", "--name-only", resolvedBase, resolvedHead],
       repoPath,
     );
 
@@ -309,7 +395,7 @@ export class NodeGitAdapter implements GitAdapter {
       return {
         hasConflicts: false,
         conflictFiles: [],
-        summary: `Clean merge check between ${baseBranch} and ${headRef}.`,
+        summary: `Clean merge check between ${resolvedBase} and ${resolvedHead}.`,
       };
     }
 
@@ -321,7 +407,7 @@ export class NodeGitAdapter implements GitAdapter {
         summary:
           conflictFiles.length > 0
             ? `Merge conflicts detected in ${conflictFiles.length} file(s): ${conflictFiles.join(", ")}`
-            : `Merge conflicts detected between ${baseBranch} and ${headRef}.`,
+            : `Merge conflicts detected between ${resolvedBase} and ${resolvedHead}.`,
       };
     }
 

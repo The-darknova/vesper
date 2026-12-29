@@ -159,12 +159,18 @@ export class OrchestratorEngine {
       createdAt: new Date().toISOString(),
     };
 
-    const replanningTask = this.repos.tasks.update(taskId, {
-      status: "replanning",
-      comments: [...existing.comments, userComment],
-    });
+    const replanningTask = this.repos.tasks.transitionStatus(
+      taskId,
+      ["queued_for_approval", "waiting_for_approval"],
+      {
+        status: "replanning",
+        comments: [...existing.comments, userComment],
+      },
+    );
     if (!replanningTask) {
-      throw new TaskNotFoundError(taskId);
+      throw new InvalidTaskTransitionError(
+        `Cannot replan task ${taskId} because its status changed concurrently.`,
+      );
     }
 
     this.telemetry.emitStateChanged("task", "updated", taskId);
@@ -308,6 +314,16 @@ export class OrchestratorEngine {
       this.telemetry.emitStateChanged("task", "updated", updated.id);
 
       return updated;
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      this.repos.tasks.update(taskId, {
+        status: existing.status,
+        blockingReasons: existing.blockingReasons.includes(`REPLAN_ERROR: ${errMsg}`)
+          ? existing.blockingReasons
+          : [...existing.blockingReasons, `REPLAN_ERROR: ${errMsg}`],
+      });
+      this.telemetry.emitStateChanged("task", "updated", taskId);
+      throw error;
     } finally {
       if (orchestratorBot) {
         this.repos.bots.setIdle(orchestratorBot.id);

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveDbPath } from "../config/env.js";
 import { SCHEMA_SQL } from "./schema.js";
 import { seedDefaultBots } from "./seed.js";
 
@@ -14,16 +15,15 @@ export interface RecoveryReport {
 export const SERVER_RESTART_BLOCKING_REASON =
   "SERVER_RESTART_RECOVERY: Task execution was interrupted by a process restart.";
 
-export function openDatabase(
-  dbPath: string = process.env.VESPER_DB_PATH ?? "./data/vesper.db",
-): DatabaseSync {
-  if (dbPath !== ":memory:") {
-    const resolvedDir = path.dirname(path.resolve(dbPath));
-    fs.mkdirSync(resolvedDir, { recursive: true });
+export function openDatabase(dbPath?: string): DatabaseSync {
+  const resolvedDbPath = resolveDbPath(dbPath);
+  if (resolvedDbPath !== ":memory:") {
+    const resolvedDir = path.dirname(resolvedDbPath);
+    fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
   }
 
-  const db = new DatabaseSync(dbPath);
-  if (dbPath !== ":memory:") {
+  const db = new DatabaseSync(resolvedDbPath);
+  if (resolvedDbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   db.exec("PRAGMA foreign_keys = ON;");
@@ -106,12 +106,16 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
+    const taskExistsStmt = db.prepare("SELECT 1 AS found FROM kanban_tasks WHERE id = ? LIMIT 1");
+
     for (const bot of runningBots) {
+      const validTaskId =
+        bot.current_task_id && taskExistsStmt.get(bot.current_task_id) ? bot.current_task_id : null;
       insertEventStmt.run(
         randomUUID(),
         bot.id,
         null,
-        bot.current_task_id,
+        validTaskId,
         "boot_recovery_bot",
         "warning",
         `Reset interrupted bot ${bot.name} from running to idle after server restart.`,

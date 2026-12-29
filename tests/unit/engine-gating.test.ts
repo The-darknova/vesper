@@ -925,4 +925,71 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
     expect(overview.matrix.repos).toHaveLength(1);
     expect(overview.matrix.cells).toHaveLength(7);
   });
+
+  it("prevents concurrent approveFinalExecution, blocks rejecting active tasks, and avoids ghost running matrix cells", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/race-repo",
+      owner: "org",
+      name: "race-repo",
+      category: "collaborator",
+    });
+
+    const waitingTask = repos.tasks.create({
+      repoId: repo.id,
+      category: "collaborator",
+      sourceType: "issue",
+      sourceRef: "12",
+      title: "Comment on issue #12",
+      description: "Post comment",
+      proposedAction: "Post public comment",
+      actionType: "public_comment",
+      riskTier: "external_public_action",
+      status: "waiting_for_approval",
+      guidelinesChecked: true,
+      attributionVerified: true,
+    });
+
+    const results = await Promise.allSettled([
+      pipeline.approveFinalExecution(waitingTask.id),
+      pipeline.approveFinalExecution(waitingTask.id),
+    ]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(gh.writeCalls).toHaveLength(1);
+
+    // Rejecting an actively executing task must fail cleanly.
+    const activeTask = repos.tasks.create({
+      repoId: repo.id,
+      category: "collaborator",
+      sourceType: "issue",
+      sourceRef: "13",
+      title: "Running task",
+      description: "Active",
+      proposedAction: "Internal triage",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      status: "approved_dispatched",
+    });
+    await expect(pipeline.rejectTask(activeTask.id)).rejects.toThrow();
+
+    // Ghost running event on an idle bot must NOT render matrix cell as running.
+    const checkerBot = repos.bots.getByRole("checker");
+    expect(checkerBot?.status).toBe("idle");
+    if (checkerBot) {
+      telemetry.emitActivity({
+        botId: checkerBot.id,
+        repoId: repo.id,
+        eventType: "checker_started",
+        status: "running",
+        message: "Stale running event",
+      });
+      const overview = telemetry.buildOverviewResponse();
+      const cell = overview.matrix.cells.find(
+        (c) => c.botId === checkerBot.id && c.repoId === repo.id,
+      );
+      expect(cell?.status).not.toBe("running");
+    }
+  });
 });

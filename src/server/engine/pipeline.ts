@@ -1,4 +1,3 @@
-import path from "node:path";
 import type {
   AgentCliRunner,
   CategoryPolicyEngine,
@@ -14,6 +13,8 @@ import type {
   Repository,
   WorkerExecutionResult,
 } from "../../shared/types.js";
+import { validateBranchName } from "../../shared/validation.js";
+import { resolveRepoCheckoutPath, resolveReposDir } from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { evaluateRiskGate } from "./gating.js";
 import { InvalidTaskTransitionError, TaskNotFoundError } from "./orchestrator.js";
@@ -27,10 +28,20 @@ function appendUniqueReason(existing: string[], candidate: string): string[] {
   return [...existing, trimmed];
 }
 
-function parseNumericRef(sourceRef: string): number {
+function parseNumericRef(sourceRef: string): number | null {
   const cleaned = sourceRef.replace(/^#/, "").trim();
+  if (!/^\d+$/.test(cleaned)) {
+    return null;
+  }
   const parsed = Number.parseInt(cleaned, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function sanitizeLabelsOrAssignees(items: string[] | undefined): string[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && !item.startsWith("-"));
 }
 
 function buildDefaultDraftPayload(
@@ -58,7 +69,8 @@ function buildDefaultDraftPayload(
       return {
         kind: "merge_pr",
         repoSlug,
-        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        prNumber:
+          typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : (refNum ?? undefined),
         mergeMethod:
           cliDraft?.mergeMethod === "merge" ||
           cliDraft?.mergeMethod === "squash" ||
@@ -70,7 +82,8 @@ function buildDefaultDraftPayload(
       return {
         kind: "review_pr",
         repoSlug,
-        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        prNumber:
+          typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : (refNum ?? undefined),
         reviewEvent: "REQUEST_CHANGES",
         body: draftBody,
         closeAfterComment: cliDraft?.closeAfterComment === true,
@@ -79,24 +92,29 @@ function buildDefaultDraftPayload(
       return {
         kind: "comment_issue",
         repoSlug,
-        issueNumber: typeof cliDraft?.issueNumber === "number" ? cliDraft.issueNumber : refNum,
+        issueNumber:
+          typeof cliDraft?.issueNumber === "number" ? cliDraft.issueNumber : (refNum ?? undefined),
         body:
           typeof cliDraft?.body === "string" && cliDraft.body.trim()
             ? cliDraft.body
-            : `Claiming issue #${refNum} in accordance with repository guidelines: ${task.proposedAction}`,
+            : `Claiming issue ${refNum ? `#${refNum}` : task.sourceRef} in accordance with repository guidelines: ${task.proposedAction}`,
       };
     case "public_comment":
       return task.sourceType === "pr"
         ? {
             kind: "comment_pr",
             repoSlug,
-            prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+            prNumber:
+              typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : (refNum ?? undefined),
             body: draftBody,
           }
         : {
             kind: "comment_issue",
             repoSlug,
-            issueNumber: typeof cliDraft?.issueNumber === "number" ? cliDraft.issueNumber : refNum,
+            issueNumber:
+              typeof cliDraft?.issueNumber === "number"
+                ? cliDraft.issueNumber
+                : (refNum ?? undefined),
             body: draftBody,
           };
     case "open_pr":
@@ -125,7 +143,8 @@ function buildDefaultDraftPayload(
       return {
         kind: "iterate_pr",
         repoSlug,
-        prNumber: typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : refNum,
+        prNumber:
+          typeof cliDraft?.prNumber === "number" ? cliDraft.prNumber : (refNum ?? undefined),
         body: draftBody,
         headBranch:
           typeof cliDraft?.headBranch === "string" && cliDraft.headBranch.trim()
@@ -134,7 +153,7 @@ function buildDefaultDraftPayload(
         commitMessage:
           typeof cliDraft?.commitMessage === "string" && cliDraft.commitMessage.trim()
             ? cliDraft.commitMessage.trim()
-            : `chore: address review feedback for PR #${refNum}`,
+            : `chore: address review feedback for PR ${refNum ? `#${refNum}` : task.sourceRef}`,
       };
     case "file_issue":
       return {
@@ -157,7 +176,9 @@ function buildDefaultDraftPayload(
         ? {
             kind: task.sourceType === "pr" ? "comment_pr" : "comment_issue",
             repoSlug,
-            ...(task.sourceType === "pr" ? { prNumber: refNum } : { issueNumber: refNum }),
+            ...(task.sourceType === "pr"
+              ? { prNumber: refNum ?? undefined }
+              : { issueNumber: refNum ?? undefined }),
             body: draftBody,
           }
         : null;
@@ -166,6 +187,7 @@ function buildDefaultDraftPayload(
 
 export class ExecutionPipeline {
   private readonly workspacesRoot: string;
+  private readonly inFlightFinalTaskIds = new Set<string>();
 
   constructor(
     private readonly repos: DbRepositories,
@@ -176,8 +198,7 @@ export class ExecutionPipeline {
     private readonly telemetry: TelemetryService,
     workspacesRoot?: string,
   ) {
-    this.workspacesRoot =
-      workspacesRoot ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
+    this.workspacesRoot = resolveReposDir(workspacesRoot);
   }
 
   async approveAndExecute(taskId: string): Promise<KanbanTask> {
@@ -197,10 +218,15 @@ export class ExecutionPipeline {
       throw new Error(`Repository not found for task ${taskId}: ${initialTask.repoId}`);
     }
 
-    let task =
-      this.repos.tasks.update(taskId, {
-        status: "approved_dispatched",
-      }) ?? initialTask;
+    const dispatched = this.repos.tasks.transitionStatus(taskId, ["queued_for_approval"], {
+      status: "approved_dispatched",
+    });
+    if (!dispatched) {
+      throw new InvalidTaskTransitionError(
+        `Cannot approve task ${taskId} because its status changed concurrently.`,
+      );
+    }
+    let task = dispatched;
 
     this.telemetry.emitActivity({
       botId: task.assignedBotId,
@@ -212,156 +238,199 @@ export class ExecutionPipeline {
     });
     this.telemetry.emitStateChanged("task", "updated", task.id);
 
-    // Hard code-enforced guard for Open Source Contributor implementation/PR actions.
-    if (task.category === "contributor" && task.actionType === "open_pr") {
-      const guard = await this.policy.assertContributorPreImplementationGuard(repo, task, this.gh);
-      if (!guard.allowed) {
-        const reason =
-          guard.blockingReason ??
-          "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
-        const blockedTask =
+    try {
+      // Hard code-enforced guard for Open Source Contributor implementation/PR actions.
+      if (task.category === "contributor" && task.actionType === "open_pr") {
+        const guard = await this.policy.assertContributorPreImplementationGuard(
+          repo,
+          task,
+          this.gh,
+        );
+        if (!guard.allowed) {
+          const reason =
+            guard.blockingReason ??
+            "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
+          const blockedTask =
+            this.repos.tasks.update(task.id, {
+              status: "waiting_for_approval",
+              attributionVerified: guard.attributionVerified,
+              guidelinesChecked: guard.guidelinesChecked,
+              blockingReasons: appendUniqueReason(task.blockingReasons, reason),
+            }) ?? task;
+
+          this.telemetry.emitActivity({
+            botId: task.assignedBotId,
+            repoId: task.repoId,
+            taskId: task.id,
+            eventType: "policy_blocked",
+            status: "warning",
+            message: reason,
+            metadata: {
+              category: task.category,
+              actionType: task.actionType,
+              attributionRule: repo.attributionRule,
+            },
+          });
+          this.telemetry.emitStateChanged("task", "updated", task.id);
+          return blockedTask;
+        }
+
+        task =
           this.repos.tasks.update(task.id, {
-            status: "waiting_for_approval",
             attributionVerified: guard.attributionVerified,
             guidelinesChecked: guard.guidelinesChecked,
-            blockingReasons: appendUniqueReason(task.blockingReasons, reason),
           }) ?? task;
-
-        this.telemetry.emitActivity({
-          botId: task.assignedBotId,
-          repoId: task.repoId,
-          taskId: task.id,
-          eventType: "policy_blocked",
-          status: "warning",
-          message: reason,
-          metadata: {
-            category: task.category,
-            actionType: task.actionType,
-            attributionRule: repo.attributionRule,
-          },
-        });
-        this.telemetry.emitStateChanged("task", "updated", task.id);
-        return blockedTask;
       }
 
+      const workerResult = await this.runWorkerPhase(task, repo);
       task =
         this.repos.tasks.update(task.id, {
-          attributionVerified: guard.attributionVerified,
-          guidelinesChecked: guard.guidelinesChecked,
+          workerResult,
+          status: "auditing",
         }) ?? task;
-    }
+      this.telemetry.emitStateChanged("task", "updated", task.id);
 
-    const workerResult = await this.runWorkerPhase(task, repo);
-    task =
-      this.repos.tasks.update(task.id, {
-        workerResult,
-        status: "auditing",
-      }) ?? task;
-    this.telemetry.emitStateChanged("task", "updated", task.id);
+      const auditorResult = await this.runAuditorPhase(task, repo, workerResult);
+      task =
+        this.repos.tasks.update(task.id, {
+          auditorResult,
+        }) ?? task;
 
-    const auditorResult = await this.runAuditorPhase(task, repo, workerResult);
-    task =
-      this.repos.tasks.update(task.id, {
-        auditorResult,
-      }) ?? task;
+      const gate = evaluateRiskGate(task, workerResult, auditorResult);
+      const repoSlug = `${repo.owner}/${repo.name}`;
 
-    const gate = evaluateRiskGate(task, workerResult, auditorResult);
-    const repoSlug = `${repo.owner}/${repo.name}`;
-
-    if (gate.shouldExecuteMerge) {
-      const prNumber = workerResult.draftPayload?.prNumber ?? parseNumericRef(task.sourceRef);
-      const mergeMethod = workerResult.draftPayload?.mergeMethod ?? "squash";
-      try {
-        const mergeResult = await this.gh.mergePr(repoSlug, prNumber, mergeMethod);
-        if (mergeResult.merged) {
-          const doneTask =
+      if (gate.shouldExecuteMerge) {
+        const prNumber =
+          workerResult.draftPayload?.prNumber ?? parseNumericRef(task.sourceRef) ?? undefined;
+        if (prNumber === undefined) {
+          const waitingReasons = appendUniqueReason(
+            gate.blockingReasons,
+            `MERGE_FAILED: Invalid PR number reference '${task.sourceRef}'.`,
+          );
+          const waitingTask =
             this.repos.tasks.update(task.id, {
-              status: "done",
-              blockingReasons: [],
+              status: "waiting_for_approval",
+              blockingReasons: waitingReasons,
+            }) ?? task;
+          this.telemetry.emitStateChanged("task", "updated", task.id);
+          return waitingTask;
+        }
+        const mergeMethod = workerResult.draftPayload?.mergeMethod ?? "squash";
+        try {
+          const mergeResult = await this.gh.mergePr(repoSlug, prNumber, mergeMethod);
+          if (mergeResult.merged) {
+            const doneTask =
+              this.repos.tasks.update(task.id, {
+                status: "done",
+                blockingReasons: [],
+              }) ?? task;
+
+            this.telemetry.emitActivity({
+              botId: task.auditorBotId,
+              repoId: task.repoId,
+              taskId: task.id,
+              eventType: "task_merged",
+              status: "success",
+              message: `Merged PR #${prNumber} on ${repoSlug}: ${mergeResult.message}`,
+              durationMs: workerResult.durationMs + auditorResult.durationMs,
+            });
+            this.telemetry.emitStateChanged("task", "updated", task.id);
+            return doneTask;
+          }
+
+          const waitingReasons = appendUniqueReason(
+            gate.blockingReasons,
+            `MERGE_FAILED: ${mergeResult.message}`,
+          );
+          const waitingTask =
+            this.repos.tasks.update(task.id, {
+              status: "waiting_for_approval",
+              blockingReasons: waitingReasons,
             }) ?? task;
 
           this.telemetry.emitActivity({
             botId: task.auditorBotId,
             repoId: task.repoId,
             taskId: task.id,
-            eventType: "task_merged",
-            status: "success",
-            message: `Merged PR #${prNumber} on ${repoSlug}: ${mergeResult.message}`,
-            durationMs: workerResult.durationMs + auditorResult.durationMs,
+            eventType: "task_waiting_approval",
+            status: "warning",
+            message: `PR #${prNumber} merge did not complete: ${mergeResult.message}`,
           });
           this.telemetry.emitStateChanged("task", "updated", task.id);
-          return doneTask;
+          return waitingTask;
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const waitingReasons = appendUniqueReason(gate.blockingReasons, `MERGE_ERROR: ${errMsg}`);
+          const waitingTask =
+            this.repos.tasks.update(task.id, {
+              status: "waiting_for_approval",
+              blockingReasons: waitingReasons,
+            }) ?? task;
+
+          this.telemetry.emitActivity({
+            botId: task.auditorBotId,
+            repoId: task.repoId,
+            taskId: task.id,
+            eventType: "task_waiting_approval",
+            status: "error",
+            message: `PR #${prNumber} merge threw error: ${errMsg}`,
+          });
+          this.telemetry.emitStateChanged("task", "updated", task.id);
+          return waitingTask;
         }
-
-        const waitingReasons = appendUniqueReason(
-          gate.blockingReasons,
-          `MERGE_FAILED: ${mergeResult.message}`,
-        );
-        const waitingTask =
-          this.repos.tasks.update(task.id, {
-            status: "waiting_for_approval",
-            blockingReasons: waitingReasons,
-          }) ?? task;
-
-        this.telemetry.emitActivity({
-          botId: task.auditorBotId,
-          repoId: task.repoId,
-          taskId: task.id,
-          eventType: "task_waiting_approval",
-          status: "warning",
-          message: `PR #${prNumber} merge did not complete: ${mergeResult.message}`,
-        });
-        this.telemetry.emitStateChanged("task", "updated", task.id);
-        return waitingTask;
-      } catch (error) {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        const waitingReasons = appendUniqueReason(gate.blockingReasons, `MERGE_ERROR: ${errMsg}`);
-        const waitingTask =
-          this.repos.tasks.update(task.id, {
-            status: "waiting_for_approval",
-            blockingReasons: waitingReasons,
-          }) ?? task;
-
-        this.telemetry.emitActivity({
-          botId: task.auditorBotId,
-          repoId: task.repoId,
-          taskId: task.id,
-          eventType: "task_waiting_approval",
-          status: "error",
-          message: `PR #${prNumber} merge threw error: ${errMsg}`,
-        });
-        this.telemetry.emitStateChanged("task", "updated", task.id);
-        return waitingTask;
       }
+
+      const finalTask =
+        this.repos.tasks.update(task.id, {
+          status: gate.nextStatus,
+          blockingReasons: gate.blockingReasons,
+        }) ?? task;
+
+      this.telemetry.emitActivity({
+        botId: task.auditorBotId ?? task.assignedBotId,
+        repoId: task.repoId,
+        taskId: task.id,
+        eventType: gate.nextStatus === "done" ? "task_done" : "task_waiting_approval",
+        status: gate.nextStatus === "done" ? "success" : "warning",
+        message:
+          gate.nextStatus === "done"
+            ? `Completed "${finalTask.title}" (${finalTask.riskTier}).`
+            : `Paused "${finalTask.title}" in waiting_for_approval.`,
+        durationMs: workerResult.durationMs + auditorResult.durationMs,
+        metadata: {
+          riskTier: finalTask.riskTier,
+          blockingReasons: gate.blockingReasons,
+        },
+      });
+      this.telemetry.emitStateChanged("task", "updated", task.id);
+      return finalTask;
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const recovered =
+        this.repos.tasks.update(task.id, {
+          status: "waiting_for_approval",
+          blockingReasons: appendUniqueReason(task.blockingReasons, `PIPELINE_ERROR: ${errMsg}`),
+        }) ?? task;
+      this.telemetry.emitActivity({
+        botId: task.assignedBotId,
+        repoId: task.repoId,
+        taskId: task.id,
+        eventType: "pipeline_error",
+        status: "error",
+        message: `Unexpected pipeline error for "${task.title}": ${errMsg}`,
+      });
+      this.telemetry.emitStateChanged("task", "updated", task.id);
+      return recovered;
     }
-
-    const finalTask =
-      this.repos.tasks.update(task.id, {
-        status: gate.nextStatus,
-        blockingReasons: gate.blockingReasons,
-      }) ?? task;
-
-    this.telemetry.emitActivity({
-      botId: task.auditorBotId ?? task.assignedBotId,
-      repoId: task.repoId,
-      taskId: task.id,
-      eventType: gate.nextStatus === "done" ? "task_done" : "task_waiting_approval",
-      status: gate.nextStatus === "done" ? "success" : "warning",
-      message:
-        gate.nextStatus === "done"
-          ? `Completed "${finalTask.title}" (${finalTask.riskTier}).`
-          : `Paused "${finalTask.title}" in waiting_for_approval.`,
-      durationMs: workerResult.durationMs + auditorResult.durationMs,
-      metadata: {
-        riskTier: finalTask.riskTier,
-        blockingReasons: gate.blockingReasons,
-      },
-    });
-    this.telemetry.emitStateChanged("task", "updated", task.id);
-    return finalTask;
   }
 
   async approveFinalExecution(taskId: string): Promise<KanbanTask> {
+    if (this.inFlightFinalTaskIds.has(taskId)) {
+      throw new InvalidTaskTransitionError(
+        `Final execution is already in progress for task ${taskId}.`,
+      );
+    }
+
     const task = this.repos.tasks.getById(taskId);
     if (!task) {
       throw new TaskNotFoundError(taskId);
@@ -373,91 +442,101 @@ export class ExecutionPipeline {
       );
     }
 
-    const repo = this.repos.repos.getById(task.repoId);
-    if (!repo) {
-      throw new Error(`Repository not found for task ${taskId}: ${task.repoId}`);
-    }
+    this.inFlightFinalTaskIds.add(taskId);
+    try {
+      const repo = this.repos.repos.getById(task.repoId);
+      if (!repo) {
+        throw new Error(`Repository not found for task ${taskId}: ${task.repoId}`);
+      }
 
-    // Re-enforce contributor guard before any public PR/implementation execution.
-    if (task.category === "contributor" && task.actionType === "open_pr") {
-      const guard = await this.policy.assertContributorPreImplementationGuard(repo, task, this.gh);
-      if (!guard.allowed) {
-        const reason =
-          guard.blockingReason ??
-          "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
-        const blocked =
+      // Re-enforce contributor guard before any public PR/implementation execution.
+      if (task.category === "contributor" && task.actionType === "open_pr") {
+        const guard = await this.policy.assertContributorPreImplementationGuard(
+          repo,
+          task,
+          this.gh,
+        );
+        if (!guard.allowed) {
+          const reason =
+            guard.blockingReason ??
+            "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.";
+          const blocked =
+            this.repos.tasks.update(task.id, {
+              status: "waiting_for_approval",
+              attributionVerified: guard.attributionVerified,
+              guidelinesChecked: guard.guidelinesChecked,
+              blockingReasons: appendUniqueReason(task.blockingReasons, reason),
+            }) ?? task;
+
+          this.telemetry.emitActivity({
+            botId: task.assignedBotId,
+            repoId: task.repoId,
+            taskId: task.id,
+            eventType: "policy_blocked",
+            status: "warning",
+            message: reason,
+          });
+          this.telemetry.emitStateChanged("task", "updated", task.id);
+          return blocked;
+        }
+      }
+
+      const payload =
+        task.workerResult?.draftPayload ?? buildDefaultDraftPayload(task, repo, null, "");
+      const repoSlug = `${repo.owner}/${repo.name}`;
+      const workspacePath =
+        repo.localPath ?? resolveRepoCheckoutPath(this.workspacesRoot, repo.owner, repo.name);
+      const startTime = Date.now();
+
+      try {
+        if (payload) {
+          await this.executeDraftPayload(payload, repoSlug, workspacePath, repo.defaultBranch);
+        }
+
+        const doneTask =
           this.repos.tasks.update(task.id, {
-            status: "waiting_for_approval",
-            attributionVerified: guard.attributionVerified,
-            guidelinesChecked: guard.guidelinesChecked,
-            blockingReasons: appendUniqueReason(task.blockingReasons, reason),
+            status: "done",
+            blockingReasons: [],
+            ...(task.actionType === "claim_or_attribution" ? { attributionVerified: true } : {}),
           }) ?? task;
 
         this.telemetry.emitActivity({
           botId: task.assignedBotId,
           repoId: task.repoId,
           taskId: task.id,
-          eventType: "policy_blocked",
-          status: "warning",
-          message: reason,
+          eventType: "task_final_executed",
+          status: "success",
+          message: `Published final action (${payload?.kind ?? task.actionType}) for "${doneTask.title}".`,
+          durationMs: Date.now() - startTime,
+          metadata: { kind: payload?.kind ?? task.actionType },
         });
         this.telemetry.emitStateChanged("task", "updated", task.id);
-        return blocked;
+        return doneTask;
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        const updated =
+          this.repos.tasks.update(task.id, {
+            status: "waiting_for_approval",
+            blockingReasons: appendUniqueReason(
+              task.blockingReasons,
+              `FINAL_EXECUTION_FAILED: ${errorMessage}`,
+            ),
+          }) ?? task;
+
+        this.telemetry.emitActivity({
+          botId: task.assignedBotId,
+          repoId: task.repoId,
+          taskId: task.id,
+          eventType: "task_final_failed",
+          status: "error",
+          message: `Final execution failed for "${task.title}": ${errorMessage}`,
+          durationMs: Date.now() - startTime,
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        return updated;
       }
-    }
-
-    const payload =
-      task.workerResult?.draftPayload ?? buildDefaultDraftPayload(task, repo, null, "");
-    const repoSlug = `${repo.owner}/${repo.name}`;
-    const workspacePath = repo.localPath ?? path.join(this.workspacesRoot, repo.id);
-    const startTime = Date.now();
-
-    try {
-      if (payload) {
-        await this.executeDraftPayload(payload, repoSlug, workspacePath, repo.defaultBranch);
-      }
-
-      const doneTask =
-        this.repos.tasks.update(task.id, {
-          status: "done",
-          blockingReasons: [],
-          ...(task.actionType === "claim_or_attribution" ? { attributionVerified: true } : {}),
-        }) ?? task;
-
-      this.telemetry.emitActivity({
-        botId: task.assignedBotId,
-        repoId: task.repoId,
-        taskId: task.id,
-        eventType: "task_final_executed",
-        status: "success",
-        message: `Published final action (${payload?.kind ?? task.actionType}) for "${doneTask.title}".`,
-        durationMs: Date.now() - startTime,
-        metadata: { kind: payload?.kind ?? task.actionType },
-      });
-      this.telemetry.emitStateChanged("task", "updated", task.id);
-      return doneTask;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const updated =
-        this.repos.tasks.update(task.id, {
-          status: "waiting_for_approval",
-          blockingReasons: appendUniqueReason(
-            task.blockingReasons,
-            `FINAL_EXECUTION_FAILED: ${errorMessage}`,
-          ),
-        }) ?? task;
-
-      this.telemetry.emitActivity({
-        botId: task.assignedBotId,
-        repoId: task.repoId,
-        taskId: task.id,
-        eventType: "task_final_failed",
-        status: "error",
-        message: `Final execution failed for "${task.title}": ${errorMessage}`,
-        durationMs: Date.now() - startTime,
-      });
-      this.telemetry.emitStateChanged("task", "updated", task.id);
-      return updated;
+    } finally {
+      this.inFlightFinalTaskIds.delete(taskId);
     }
   }
 
@@ -467,19 +546,23 @@ export class ExecutionPipeline {
       throw new TaskNotFoundError(taskId);
     }
 
-    if (existing.status === "done") {
-      throw new InvalidTaskTransitionError(`Cannot reject task ${taskId} that is already done.`);
+    const rejected = this.repos.tasks.transitionStatus(
+      taskId,
+      ["queued_for_approval", "waiting_for_approval"],
+      {
+        status: "rejected",
+      },
+    );
+    if (!rejected) {
+      throw new InvalidTaskTransitionError(
+        `Cannot reject task ${taskId} from status '${existing.status}'. Only queued_for_approval or waiting_for_approval tasks can be rejected.`,
+      );
     }
 
     const trimmedReason = reason?.trim();
-    if (trimmedReason) {
-      this.repos.tasks.appendComment(taskId, "user", `Rejected: ${trimmedReason}`);
-    }
-
-    const rejected =
-      this.repos.tasks.update(taskId, {
-        status: "rejected",
-      }) ?? existing;
+    const finalTask = trimmedReason
+      ? (this.repos.tasks.appendComment(taskId, "user", `Rejected: ${trimmedReason}`) ?? rejected)
+      : rejected;
 
     this.telemetry.emitActivity({
       botId: existing.assignedBotId,
@@ -492,7 +575,7 @@ export class ExecutionPipeline {
         : `Rejected "${existing.title}".`,
     });
     this.telemetry.emitStateChanged("task", "updated", taskId);
-    return rejected;
+    return finalTask;
   }
 
   private async runWorkerPhase(task: KanbanTask, repo: Repository): Promise<WorkerExecutionResult> {
@@ -504,7 +587,8 @@ export class ExecutionPipeline {
     const botId = workerBot?.id ?? "worker";
     const botName = workerBot?.name ?? "Worker";
     const repoSlug = `${repo.owner}/${repo.name}`;
-    const workspacePath = repo.localPath ?? path.join(this.workspacesRoot, repo.id);
+    const workspacePath =
+      repo.localPath ?? resolveRepoCheckoutPath(this.workspacesRoot, repo.owner, repo.name);
     const startTime = Date.now();
 
     if (workerBot) {
@@ -526,16 +610,22 @@ export class ExecutionPipeline {
       let prDetail: GhPullRequestDetail | null = null;
 
       if (task.sourceType === "issue") {
-        try {
-          issueDetail = await this.gh.viewIssue(repoSlug, parseNumericRef(task.sourceRef));
-        } catch {
-          // Issue lookup may not apply in synthetic tests; continue safely.
+        const issueNum = parseNumericRef(task.sourceRef);
+        if (issueNum !== null) {
+          try {
+            issueDetail = await this.gh.viewIssue(repoSlug, issueNum);
+          } catch {
+            // Issue lookup may not apply in synthetic tests; continue safely.
+          }
         }
       } else if (task.sourceType === "pr") {
-        try {
-          prDetail = await this.gh.viewPr(repoSlug, parseNumericRef(task.sourceRef));
-        } catch {
-          // PR lookup may not apply in synthetic tests; continue safely.
+        const prNum = parseNumericRef(task.sourceRef);
+        if (prNum !== null) {
+          try {
+            prDetail = await this.gh.viewPr(repoSlug, prNum);
+          } catch {
+            // PR lookup may not apply in synthetic tests; continue safely.
+          }
         }
       }
 
@@ -549,6 +639,10 @@ export class ExecutionPipeline {
       try {
         const cloneRes = await this.git.ensureClone(repo.url, workspacePath, repo.defaultBranch);
         artifacts.push(cloneRes.repoPath);
+        if (repo.localPath !== cloneRes.repoPath) {
+          this.repos.repos.update(repo.id, { localPath: cloneRes.repoPath });
+          this.telemetry.emitStateChanged("repository", "updated", repo.id);
+        }
         await this.git.fetch(cloneRes.repoPath);
 
         if (task.actionType === "open_pr") {
@@ -615,7 +709,7 @@ export class ExecutionPipeline {
             customCommand: workerBot.customCommand,
             cwd: workspacePath,
           });
-          cliCommand = [cliRes.command, ...cliRes.args].join(" ");
+          cliCommand = `${cliRes.command} (${cliRes.provider}${workerBot.model ? ` / ${workerBot.model}` : ""})`;
           cliExitCode = cliRes.exitCode;
           cliParsed = cliRes.parsedJson;
           cliStdout = cliRes.stdout;
@@ -835,55 +929,66 @@ export class ExecutionPipeline {
     workspacePath: string,
     defaultBranch: string,
   ): Promise<void> {
+    const requirePositiveInt = (val: number | undefined, label: string): number => {
+      if (typeof val !== "number" || !Number.isInteger(val) || val <= 0) {
+        throw new Error(`Invalid or missing ${label} for draft payload '${payload.kind}'.`);
+      }
+      return val;
+    };
+
     switch (payload.kind) {
       case "comment_issue":
         await this.gh.commentIssue(
-          payload.repoSlug || repoSlug,
-          payload.issueNumber ?? 1,
+          repoSlug,
+          requirePositiveInt(payload.issueNumber, "issueNumber"),
           payload.body ?? "",
         );
         return;
       case "label_issue":
         await this.gh.labelIssue(
-          payload.repoSlug || repoSlug,
-          payload.issueNumber ?? 1,
-          payload.labels ?? [],
+          repoSlug,
+          requirePositiveInt(payload.issueNumber, "issueNumber"),
+          sanitizeLabelsOrAssignees(payload.labels),
         );
         return;
       case "assign_issue":
         await this.gh.assignIssue(
-          payload.repoSlug || repoSlug,
-          payload.issueNumber ?? 1,
-          payload.assignees ?? [],
+          repoSlug,
+          requirePositiveInt(payload.issueNumber, "issueNumber"),
+          sanitizeLabelsOrAssignees(payload.assignees),
         );
         return;
       case "comment_pr":
         await this.gh.commentPr(
-          payload.repoSlug || repoSlug,
-          payload.prNumber ?? 1,
+          repoSlug,
+          requirePositiveInt(payload.prNumber, "prNumber"),
           payload.body ?? "",
         );
         return;
       case "review_pr": {
-        const prNumber = payload.prNumber ?? 1;
+        const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
         await this.gh.reviewPr(
-          payload.repoSlug || repoSlug,
+          repoSlug,
           prNumber,
           payload.reviewEvent ?? "COMMENT",
           payload.body ?? "",
         );
         if (payload.closeAfterComment) {
-          await this.gh.closePr(payload.repoSlug || repoSlug, prNumber);
+          await this.gh.closePr(repoSlug, prNumber);
         }
         return;
       }
       case "close_pr":
-        await this.gh.closePr(payload.repoSlug || repoSlug, payload.prNumber ?? 1, payload.body);
+        await this.gh.closePr(
+          repoSlug,
+          requirePositiveInt(payload.prNumber, "prNumber"),
+          payload.body,
+        );
         return;
       case "merge_pr": {
         const mergeRes = await this.gh.mergePr(
-          payload.repoSlug || repoSlug,
-          payload.prNumber ?? 1,
+          repoSlug,
+          requirePositiveInt(payload.prNumber, "prNumber"),
           payload.mergeMethod ?? "squash",
         );
         if (!mergeRes.merged) {
@@ -893,37 +998,48 @@ export class ExecutionPipeline {
       }
       case "create_issue":
         await this.gh.createIssue(
-          payload.repoSlug || repoSlug,
+          repoSlug,
           payload.title ?? "Automated issue report",
           payload.body ?? "",
-          payload.labels,
+          sanitizeLabelsOrAssignees(payload.labels),
         );
         return;
       case "create_pr": {
-        const headBranch = payload.headBranch ?? "vesper/auto-pr";
-        const baseBranch = payload.baseBranch ?? defaultBranch;
+        const headBranchCheck = validateBranchName(payload.headBranch ?? "vesper/auto-pr");
+        if (!headBranchCheck.ok) {
+          throw new Error(headBranchCheck.error);
+        }
+        const baseBranchCheck = validateBranchName(payload.baseBranch ?? defaultBranch);
+        if (!baseBranchCheck.ok) {
+          throw new Error(baseBranchCheck.error);
+        }
         const pushRes = await this.git.commitAndPush(
           workspacePath,
-          headBranch,
+          headBranchCheck.value,
           payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`,
         );
         if (!pushRes.pushed) {
           throw new Error(pushRes.message || "Failed to push branch before opening PR.");
         }
         await this.gh.createPr(
-          payload.repoSlug || repoSlug,
+          repoSlug,
           payload.title ?? "Automated pull request",
           payload.body ?? "",
-          headBranch,
-          baseBranch,
+          headBranchCheck.value,
+          baseBranchCheck.value,
         );
         return;
       }
       case "iterate_pr": {
+        const prNumber = requirePositiveInt(payload.prNumber, "prNumber");
         if (payload.headBranch) {
+          const headBranchCheck = validateBranchName(payload.headBranch);
+          if (!headBranchCheck.ok) {
+            throw new Error(headBranchCheck.error);
+          }
           const pushRes = await this.git.commitAndPush(
             workspacePath,
-            payload.headBranch,
+            headBranchCheck.value,
             payload.commitMessage ?? "chore: address PR review feedback",
           );
           if (!pushRes.pushed) {
@@ -931,8 +1047,8 @@ export class ExecutionPipeline {
           }
         }
         await this.gh.commentPr(
-          payload.repoSlug || repoSlug,
-          payload.prNumber ?? 1,
+          repoSlug,
+          prNumber,
           payload.body ?? "Updated PR to address review feedback.",
         );
         return;

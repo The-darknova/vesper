@@ -129,15 +129,20 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
       };
     }
 
+    const realRoot = await fs.realpath(repoPathOrSlug).catch(() => path.resolve(repoPathOrSlug));
     const inspectedFiles: string[] = [];
     const contents: string[] = [];
 
     for (const relFile of GUIDELINE_CANDIDATE_FILES) {
       const fullPath = path.join(repoPathOrSlug, relFile);
       try {
-        const stat = await fs.stat(fullPath);
+        const realTarget = await fs.realpath(fullPath);
+        const isInsideRoot =
+          realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`);
+        if (!isInsideRoot) continue;
+        const stat = await fs.stat(realTarget);
         if (!stat.isFile()) continue;
-        const text = await fs.readFile(fullPath, "utf8");
+        const text = await fs.readFile(realTarget, "utf8");
         inspectedFiles.push(relFile);
         contents.push(text);
       } catch {

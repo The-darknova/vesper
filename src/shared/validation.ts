@@ -9,10 +9,26 @@ export interface ParsedRepoUrl {
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const VALID_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
-const SHELL_METACHAR_RE = /[;&|$`><\n\r\t ]/;
+const VALID_SSH_HOST_RE = /^[A-Za-z0-9.-]+$/;
+const SHELL_METACHAR_RE = /[;&|$`><'"(){}\n\r\t ]/;
+const MAX_INTERVAL_MS = 365 * 24 * 3_600_000;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function sanitizeRepoName(rawName: string): string {
   return rawName.endsWith(".git") ? rawName.slice(0, -4) : rawName;
+}
+
+function isValidRepoSegment(segment: string): boolean {
+  if (!segment || segment === "." || segment === "..") return false;
+  if (segment.startsWith("-") || segment.includes("..")) return false;
+  return VALID_SEGMENT_RE.test(segment);
 }
 
 /**
@@ -20,17 +36,30 @@ function sanitizeRepoName(rawName: string): string {
  * or local filesystem repository paths.
  */
 export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
+  if (hasControlChars(rawUrl)) {
+    return { ok: false, error: "Repository URL contains invalid control characters." };
+  }
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     return { ok: false, error: "Repository URL cannot be empty." };
+  }
+  if (trimmed.startsWith("-")) {
+    return { ok: false, error: "Repository URL cannot start with '-'." };
   }
 
   // SSH format: git@github.com:owner/name(.git)
   const sshMatch = /^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(trimmed);
   if (sshMatch) {
+    const host = sshMatch[1] ?? "";
     const owner = sshMatch[2] ?? "";
     const name = sanitizeRepoName(sshMatch[3] ?? "");
-    if (!VALID_SEGMENT_RE.test(owner) || !VALID_SEGMENT_RE.test(name)) {
+    if (!VALID_SSH_HOST_RE.test(host) || host.startsWith("-") || host.includes("..")) {
+      return {
+        ok: false,
+        error: "Repository SSH URL contains invalid host.",
+      };
+    }
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(name)) {
       return {
         ok: false,
         error: "Repository SSH URL contains invalid owner or repository name.",
@@ -58,10 +87,16 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
         error: "Local repository path must include at least parent/owner and repository name.",
       };
     }
+    if (parts.some((part) => part === ".." || part === ".")) {
+      return {
+        ok: false,
+        error: "Local repository path cannot contain '.' or '..' traversal segments.",
+      };
+    }
     const owner = parts[parts.length - 2] ?? "";
     const rawRepo = parts[parts.length - 1] ?? "";
     const name = sanitizeRepoName(rawRepo);
-    if (!owner || !name || !VALID_SEGMENT_RE.test(owner) || !VALID_SEGMENT_RE.test(name)) {
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(name)) {
       return {
         ok: false,
         error: "Local repository path contains invalid owner or repository name.",
@@ -92,6 +127,12 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
 
   if (parsed.protocol === "file:") {
     const pathname = decodeURIComponent(parsed.pathname).replace(/\/+$/, "");
+    if (hasControlChars(pathname) || pathname.startsWith("-")) {
+      return {
+        ok: false,
+        error: "file:// repository URL contains invalid path characters.",
+      };
+    }
     const parts = pathname.split("/").filter(Boolean);
     if (parts.length < 2) {
       return {
@@ -99,9 +140,15 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
         error: "file:// repository URL must include owner and repository name.",
       };
     }
+    if (parts.some((part) => part === ".." || part === ".")) {
+      return {
+        ok: false,
+        error: "file:// repository URL cannot contain '.' or '..' traversal segments.",
+      };
+    }
     const owner = parts[parts.length - 2] ?? "";
     const name = sanitizeRepoName(parts[parts.length - 1] ?? "");
-    if (!owner || !name || !VALID_SEGMENT_RE.test(owner) || !VALID_SEGMENT_RE.test(name)) {
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(name)) {
       return {
         ok: false,
         error: "file:// repository URL contains invalid segments.",
@@ -126,8 +173,14 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
     };
   }
 
-  if (!parsed.hostname) {
-    return { ok: false, error: "Repository URL is missing hostname." };
+  if (!parsed.hostname || parsed.hostname.startsWith("-")) {
+    return { ok: false, error: "Repository URL is missing a valid hostname." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Repository URL must not contain embedded credentials." };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: "Repository URL must not contain query strings or fragments." };
   }
 
   const pathParts = parsed.pathname.replace(/\/+$/, "").split("/").filter(Boolean);
@@ -140,7 +193,7 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
 
   const owner = pathParts[0] ?? "";
   const name = sanitizeRepoName(pathParts[1] ?? "");
-  if (!owner || !name || !VALID_SEGMENT_RE.test(owner) || !VALID_SEGMENT_RE.test(name)) {
+  if (!isValidRepoSegment(owner) || !isValidRepoSegment(name)) {
     return {
       ok: false,
       error: "Repository URL contains invalid owner or repository name.",
@@ -223,9 +276,16 @@ export function validateCronExpression(expression: string): ValidationResult<Par
       };
     }
     const multiplier = unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000;
+    const intervalMs = amount * multiplier;
+    if (!Number.isFinite(intervalMs) || intervalMs > MAX_INTERVAL_MS) {
+      return {
+        ok: false,
+        error: "Interval duration cannot exceed 365 days.",
+      };
+    }
     return {
       ok: true,
-      value: { kind: "interval", intervalMs: amount * multiplier },
+      value: { kind: "interval", intervalMs },
     };
   }
 
@@ -278,11 +338,61 @@ export function validateCustomCommand(
       error: "Custom command cannot be an empty string.",
     };
   }
-  if (SHELL_METACHAR_RE.test(trimmed)) {
+  if (hasControlChars(trimmed) || SHELL_METACHAR_RE.test(trimmed) || trimmed.startsWith("-")) {
     return {
       ok: false,
       error:
-        "Custom command must be a single executable path or binary name without spaces or shell metacharacters.",
+        "Custom command must be a single executable path or binary name without spaces, leading '-', or shell metacharacters.",
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+const INVALID_BRANCH_CHAR_RE = /[~^:?*[\\\s]/;
+
+/**
+ * Validates a Git branch/ref name against option injection and invalid ref syntax.
+ */
+export function validateBranchName(branch: string): ValidationResult<string> {
+  const trimmed = branch.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Branch name cannot be empty." };
+  }
+  if (trimmed.length > 255) {
+    return { ok: false, error: "Branch name must be 255 characters or fewer." };
+  }
+  if (
+    hasControlChars(trimmed) ||
+    INVALID_BRANCH_CHAR_RE.test(trimmed) ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.includes("@{")
+  ) {
+    return { ok: false, error: `Invalid Git branch name: '${trimmed}'.` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Validates an optional CLI model identifier (empty string means provider default).
+ */
+export function validateModelName(model: string): ValidationResult<string> {
+  const trimmed = model.trim();
+  if (!trimmed) {
+    return { ok: true, value: "" };
+  }
+  if (trimmed.length > 128) {
+    return { ok: false, error: "Model name must be 128 characters or fewer." };
+  }
+  if (hasControlChars(trimmed) || /\s/.test(trimmed) || trimmed.startsWith("-")) {
+    return {
+      ok: false,
+      error: "Model name cannot contain whitespace, control characters, or start with '-'.",
     };
   }
   return { ok: true, value: trimmed };

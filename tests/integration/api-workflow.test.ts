@@ -243,10 +243,14 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     // 1. Health & Overview
     const healthRes = await fetch(`${live.baseUrl}/api/health`);
     expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(healthRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(healthRes.headers.get("cache-control")).toBe("no-store");
     const health = (await healthRes.json()) as HealthResponse;
     expect(health.ok).toBe(true);
     expect(health.dbReady).toBe(true);
     expect(health.schedulerRunning).toBe(false);
+    expect(health.reposDir).toBe(path.resolve(workspacesDir));
 
     const overviewRes = await fetch(`${live.baseUrl}/api/overview`);
     expect(overviewRes.status).toBe(200);
@@ -343,7 +347,7 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     const maintRepo = (await createMaintRes.json()) as Repository;
     expect(maintRepo.owner).toBe("acme");
     expect(maintRepo.name).toBe("core-api");
-    expect(maintRepo.localPath).toBeTruthy();
+    expect(maintRepo.localPath).toBe(path.resolve(workspacesDir, "acme", "core-api"));
 
     // Verify SSE delivered live activity + state_changed events for repo registration
     await readEventsUntil((evs) =>

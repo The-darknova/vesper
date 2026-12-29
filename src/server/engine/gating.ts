@@ -20,7 +20,7 @@ function appendUniqueReason(reasons: string[], candidate: string): void {
 
 /**
  * Pure risk-tiered gating decision applied after Worker and Auditor execution
- * per SPEC.md Section 4.2.
+ * per docs/adr/0001-initial-architecture.md.
  */
 export function evaluateRiskGate(
   task: KanbanTask,

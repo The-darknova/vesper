@@ -9,6 +9,7 @@ export interface OverviewRouteDeps {
   db: DatabaseSync;
   scheduler: SchedulerService;
   telemetry: TelemetryService;
+  reposDir: string;
 }
 
 export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
@@ -24,13 +25,14 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
     }
 
     const payload: HealthResponse = {
-      ok: true,
+      ok: dbReady,
       dbReady,
       schedulerRunning: deps.scheduler.isRunning(),
+      reposDir: deps.reposDir,
       timestamp: new Date().toISOString(),
     };
 
-    return c.json(payload);
+    return c.json(payload, dbReady ? 200 : 503);
   });
 
   router.get("/overview", (c) => {

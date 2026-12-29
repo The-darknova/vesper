@@ -680,4 +680,62 @@ describe("DefaultCategoryPolicyEngine", () => {
     );
     expect(allowedOpen.allowed).toBe(true);
   });
+
+  it("blocks symlink escapes in inspectLocalFiles and inspectGuidelines", async () => {
+    const root = await makeTempDir("rc-symlink-");
+    const secretFile = path.join(root, "secret.txt");
+    const repoDir = path.join(root, "repo");
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.writeFile(secretFile, "TOP_SECRET_VALUE", "utf8");
+    await fs.symlink(secretFile, path.join(repoDir, "CONTRIBUTING.md"));
+
+    const git = new NodeGitAdapter({ workspacesDir: root });
+    const inspected = await git.inspectLocalFiles(repoDir, ["CONTRIBUTING.md"]);
+    expect(inspected["CONTRIBUTING.md"]).toBeNull();
+
+    const engine = new DefaultCategoryPolicyEngine();
+    const guidelines = await engine.inspectGuidelines(repoDir);
+    expect(guidelines.guidelinesFound).toBe(false);
+    expect(guidelines.inspectedFiles).toEqual([]);
+  });
+
+  it("rejects leading-dash repo URLs and branch names in NodeGitAdapter", async () => {
+    const root = await makeTempDir("rc-git-sec-");
+    const git = new NodeGitAdapter({ workspacesDir: root });
+    await expect(git.ensureClone("--upload-pack=evil", path.join(root, "dest"))).rejects.toThrow();
+    const badCheckout = await git.checkoutBranch(root, "-b-evil", false);
+    expect(badCheckout.ok).toBe(false);
+  });
+
+  it("inherits configured repo/user git identity and honors VESPER_GIT_AUTHOR_* overrides", async () => {
+    const root = await makeTempDir("rc-git-id-");
+    const bareRepo = path.join(root, "acme", "idtest.git");
+    const workClone = path.join(root, "work");
+    await fs.mkdir(path.dirname(bareRepo), { recursive: true });
+    runGitSync(["init", "--bare", "--initial-branch=main", bareRepo], root);
+    runGitSync(["clone", bareRepo, workClone], root);
+    runGitSync(["checkout", "-B", "main"], workClone);
+    runGitSync(["config", "user.name", "Local Owner"], workClone);
+    runGitSync(["config", "user.email", "owner@example.com"], workClone);
+
+    const git = new NodeGitAdapter({ workspacesDir: root });
+    await fs.writeFile(path.join(workClone, "a.txt"), "one\n", "utf8");
+    const res1 = await git.commitAndPush(workClone, "main", "commit with local identity");
+    expect(res1.committed).toBe(true);
+    const author1 = runGitSync(["log", "-1", "--format=%an <%ae>"], workClone).trim();
+    expect(author1).toBe("Local Owner <owner@example.com>");
+
+    process.env.VESPER_GIT_AUTHOR_NAME = "Custom Bot";
+    process.env.VESPER_GIT_AUTHOR_EMAIL = "bot@example.com";
+    try {
+      await fs.writeFile(path.join(workClone, "b.txt"), "two\n", "utf8");
+      const res2 = await git.commitAndPush(workClone, "main", "commit with env override");
+      expect(res2.committed).toBe(true);
+      const author2 = runGitSync(["log", "-1", "--format=%an <%ae>"], workClone).trim();
+      expect(author2).toBe("Custom Bot <bot@example.com>");
+    } finally {
+      delete process.env.VESPER_GIT_AUTHOR_NAME;
+      delete process.env.VESPER_GIT_AUTHOR_EMAIL;
+    }
+  });
 });

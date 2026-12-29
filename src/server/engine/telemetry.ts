@@ -223,7 +223,7 @@ export class TelemetryService {
           status = "blocked";
         } else if (latestEvent?.status === "error") {
           status = "error";
-        } else if (latestEvent?.status === "running") {
+        } else if (latestEvent?.status === "running" && bot.status === "running") {
           status = "running";
         } else if (repoTasksForBot.some((task) => task.status === "waiting_for_approval")) {
           status = "waiting";

@@ -6,10 +6,14 @@ import type {
   UpdateRoutineRequest,
 } from "../../shared/api.js";
 import type { CliProvider, RoutineCategoryFilter } from "../../shared/types.js";
-import { validateCronExpression, validateCustomCommand } from "../../shared/validation.js";
+import {
+  validateCronExpression,
+  validateCustomCommand,
+  validateModelName,
+} from "../../shared/validation.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { CheckerConflictError, type CheckerEngine } from "../engine/checker.js";
-import { computeNextRunAt } from "../engine/scheduler.js";
+import { CronScheduleError, computeNextRunAt } from "../engine/scheduler.js";
 import type { TelemetryService } from "../engine/telemetry.js";
 
 const VALID_CLI_PROVIDERS = new Set<CliProvider>(["claude", "codex", "agy", "opencode", "custom"]);
@@ -60,8 +64,16 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       return c.json({ error: "Invalid cliProvider." }, 400);
     }
 
-    if (body.model !== undefined && typeof body.model !== "string") {
-      return c.json({ error: "model must be a string." }, 400);
+    let validatedModel: string | undefined;
+    if (body.model !== undefined) {
+      if (typeof body.model !== "string") {
+        return c.json({ error: "model must be a string." }, 400);
+      }
+      const modelCheck = validateModelName(body.model);
+      if (!modelCheck.ok) {
+        return c.json({ error: modelCheck.error }, 400);
+      }
+      validatedModel = modelCheck.value;
     }
 
     let validatedCustomCommand: string | null | undefined;
@@ -76,9 +88,19 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       validatedCustomCommand = cmdValidation.value;
     }
 
+    const effectiveProvider = body.cliProvider ?? existing.cliProvider;
+    const effectiveCustomCommand =
+      validatedCustomCommand !== undefined ? validatedCustomCommand : existing.customCommand;
+    if (effectiveProvider === "custom" && !effectiveCustomCommand) {
+      return c.json(
+        { error: "Custom CLI provider requires a non-empty customCommand executable." },
+        400,
+      );
+    }
+
     const updated = deps.repos.bots.updateConfig(id, {
       cliProvider: body.cliProvider,
-      model: body.model,
+      model: validatedModel,
       customCommand: validatedCustomCommand,
     });
 
@@ -140,7 +162,17 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
 
     const trimmedCron = body.cronExpression.trim();
     const enabled = body.enabled ?? true;
-    const nextRunAt = enabled ? computeNextRunAt(trimmedCron) : null;
+    let nextRunAt: string | null = null;
+    if (enabled) {
+      try {
+        nextRunAt = computeNextRunAt(trimmedCron);
+      } catch (error) {
+        if (error instanceof CronScheduleError) {
+          return c.json({ error: error.message }, 400);
+        }
+        throw error;
+      }
+    }
 
     const created = deps.repos.routines.create({
       name: body.name.trim(),
@@ -208,9 +240,27 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       }
       nextCron = body.cronExpression.trim();
       const willBeEnabled = body.enabled ?? existing.enabled;
-      nextRunAt = willBeEnabled ? computeNextRunAt(nextCron) : null;
+      if (willBeEnabled) {
+        try {
+          nextRunAt = computeNextRunAt(nextCron);
+        } catch (error) {
+          if (error instanceof CronScheduleError) {
+            return c.json({ error: error.message }, 400);
+          }
+          throw error;
+        }
+      } else {
+        nextRunAt = null;
+      }
     } else if (body.enabled === true && !existing.nextRunAt) {
-      nextRunAt = computeNextRunAt(existing.cronExpression);
+      try {
+        nextRunAt = computeNextRunAt(existing.cronExpression);
+      } catch (error) {
+        if (error instanceof CronScheduleError) {
+          return c.json({ error: error.message }, 400);
+        }
+        throw error;
+      }
     } else if (body.enabled === false) {
       nextRunAt = null;
     }

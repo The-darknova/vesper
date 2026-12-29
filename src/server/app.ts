@@ -13,6 +13,7 @@ import type {
 import { NodeAgentCliRunner } from "./adapters/agent-cli.js";
 import { NodeGhAdapter } from "./adapters/gh.js";
 import { NodeGitAdapter } from "./adapters/git.js";
+import { resolveReposDir } from "./config/repos-dir.js";
 import { initializeDatabase, type RecoveryReport } from "./db/client.js";
 import { createRepositories, type DbRepositories } from "./db/repositories.js";
 import { CheckerEngine } from "./engine/checker.js";
@@ -28,6 +29,7 @@ import { createOverviewRoutes } from "./routes/overview.js";
 
 export interface CreateAppOptions {
   dbPath?: string;
+  reposDir?: string;
   workspacesDir?: string;
   git?: GitAdapter;
   gh?: GhAdapter;
@@ -56,24 +58,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const repos = createRepositories(db);
   const telemetry = new TelemetryService(db, repos);
 
-  const workspacesDir =
-    options.workspacesDir ?? process.env.VESPER_WORKSPACES_DIR ?? "./data/workspaces";
-  const git = options.git ?? new NodeGitAdapter({ workspacesDir });
+  const reposDir = resolveReposDir(options.reposDir ?? options.workspacesDir);
+  fs.mkdirSync(reposDir, { recursive: true });
+  const git = options.git ?? new NodeGitAdapter({ workspacesDir: reposDir });
   const gh = options.gh ?? new NodeGhAdapter();
   const agentCli = options.agentCli ?? new NodeAgentCliRunner();
   const policy = options.policy ?? new DefaultCategoryPolicyEngine();
 
   const orchestrator = new OrchestratorEngine(repos, agentCli, policy, telemetry);
   const checker = new CheckerEngine(repos, git, gh, agentCli, policy, orchestrator, telemetry);
-  const pipeline = new ExecutionPipeline(
-    repos,
-    git,
-    gh,
-    agentCli,
-    policy,
-    telemetry,
-    workspacesDir,
-  );
+  const pipeline = new ExecutionPipeline(repos, git, gh, agentCli, policy, telemetry, reposDir);
   const scheduler = new SchedulerService(
     repos,
     checker,
@@ -87,6 +81,17 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   const app = new Hono();
 
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cross-Origin-Resource-Policy", "same-origin");
+    if (c.req.path.startsWith("/api/") && c.req.path !== "/api/events/stream") {
+      c.header("Cache-Control", "no-store");
+    }
+  });
+
   app.onError((err, c) => {
     if (err instanceof HTTPException) {
       return c.json({ error: err.message }, err.status);
@@ -95,7 +100,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json({ error: message }, 500);
   });
 
-  app.route("/api", createOverviewRoutes({ db, scheduler, telemetry }));
+  app.route("/api", createOverviewRoutes({ db, scheduler, telemetry, reposDir }));
   app.route(
     "/api",
     createFleetRoutes({
@@ -103,7 +108,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       git,
       policy,
       telemetry,
-      workspacesDir,
+      reposDir,
     }),
   );
   app.route("/api", createOrchestrationRoutes({ repos, checker, telemetry }));
@@ -116,6 +121,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist", "client");
   const clientIndexPath = path.join(clientDistDir, "index.html");
   if (fs.existsSync(clientIndexPath)) {
+    const cachedClientIndexHtml = fs.readFileSync(clientIndexPath, "utf8");
     const staticMiddleware = serveStatic({ root: clientDistDir });
     app.use("*", async (c, next) => {
       if (c.req.path === "/api" || c.req.path.startsWith("/api/")) {
@@ -128,8 +134,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       if (c.req.path === "/api" || c.req.path.startsWith("/api/")) {
         return next();
       }
-      const html = fs.readFileSync(clientIndexPath, "utf8");
-      return c.html(html);
+      return c.html(cachedClientIndexHtml);
     });
   }
 

@@ -39,6 +39,13 @@ function matchesCronField(field: string, value: number, isDayOfWeek = false): bo
   return false;
 }
 
+export class CronScheduleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CronScheduleError";
+  }
+}
+
 /**
  * Computes the next execution ISO timestamp from `fromDate` for either
  * interval (`every:<N>(s|m|h)`) or 5-field cron (`min hour dom month dow`) schedules.
@@ -46,7 +53,7 @@ function matchesCronField(field: string, value: number, isDayOfWeek = false): bo
 export function computeNextRunAt(cronExpression: string, fromDate: Date = new Date()): string {
   const validation = validateCronExpression(cronExpression);
   if (!validation.ok) {
-    throw new Error(validation.error);
+    throw new CronScheduleError(validation.error);
   }
 
   const parsed = validation.value;
@@ -59,28 +66,45 @@ export function computeNextRunAt(cronExpression: string, fromDate: Date = new Da
   cursor.setUTCSeconds(0, 0);
   cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
 
-  const maxMinutes = 366 * 24 * 60;
-  for (let i = 0; i < maxMinutes; i += 1) {
-    const minute = cursor.getUTCMinutes();
-    const hour = cursor.getUTCHours();
-    const dom = cursor.getUTCDate();
-    const month = cursor.getUTCMonth() + 1;
-    const dow = cursor.getUTCDay();
+  const endLimitMs = fromDate.getTime() + 4 * 366 * 24 * 3_600_000;
+  let guard = 0;
 
-    if (
-      matchesCronField(minuteField, minute) &&
-      matchesCronField(hourField, hour) &&
-      matchesCronField(domField, dom) &&
-      matchesCronField(monthField, month) &&
-      matchesCronField(dowField, dow, true)
-    ) {
-      return cursor.toISOString();
+  while (cursor.getTime() <= endLimitMs && guard < 100_000) {
+    guard += 1;
+
+    const month = cursor.getUTCMonth() + 1;
+    if (!matchesCronField(monthField, month)) {
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1, 1);
+      cursor.setUTCHours(0, 0, 0, 0);
+      continue;
     }
 
-    cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+    const dom = cursor.getUTCDate();
+    const dow = cursor.getUTCDay();
+    if (!matchesCronField(domField, dom) || !matchesCronField(dowField, dow, true)) {
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+      cursor.setUTCHours(0, 0, 0, 0);
+      continue;
+    }
+
+    const hour = cursor.getUTCHours();
+    if (!matchesCronField(hourField, hour)) {
+      cursor.setUTCHours(cursor.getUTCHours() + 1, 0, 0, 0);
+      continue;
+    }
+
+    const minute = cursor.getUTCMinutes();
+    if (!matchesCronField(minuteField, minute)) {
+      cursor.setUTCMinutes(cursor.getUTCMinutes() + 1, 0, 0);
+      continue;
+    }
+
+    return cursor.toISOString();
   }
 
-  throw new Error(`Could not find next execution time for cron expression: ${cronExpression}`);
+  throw new CronScheduleError(
+    `Could not find next execution time for cron expression: ${cronExpression}`,
+  );
 }
 
 export class SchedulerService {

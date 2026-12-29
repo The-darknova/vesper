@@ -1,5 +1,8 @@
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
+import { loadVesperEnv } from "./config/env.js";
+
+loadVesperEnv();
 
 const parsedPort = Number.parseInt(process.env.PORT ?? "3001", 10);
 const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3001;

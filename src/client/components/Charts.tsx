@@ -1,124 +1,311 @@
-import { useState } from "react";
+import { type KeyboardEvent, useId, useMemo, useRef, useState } from "react";
 import type {
   OverviewKpis,
   OverviewOutcomeByCategory,
   OverviewTimeSeriesPoint,
 } from "../../shared/api.js";
 import type { RepoCategory } from "../../shared/types.js";
+import {
+  ACTIVITY_SERIES_ORDER,
+  type ActivitySeriesKey,
+  buildContinuousTimeSeries,
+  buildMonotoneTrendPath,
+  computeNiceScale,
+  computeStackedSegments,
+  formatBucketRangeLocal,
+  formatDateShortLocal,
+  formatHourLocal,
+  getLocalTimezoneShort,
+  getVisibleBucketTotal,
+  summarizeTimeSeries,
+  type TimeWindowHours,
+} from "../lib/timeseries.js";
 import { CATEGORY_LABELS } from "./Layout.js";
 
 interface ActivityTimeSeriesChartProps {
   data: OverviewTimeSeriesPoint[];
 }
 
-function formatBucketLabel(bucket: string): string {
-  const date = new Date(bucket);
-  if (Number.isNaN(date.getTime())) {
-    return bucket.length > 10 ? bucket.slice(0, 10) : bucket;
-  }
-  const hh = String(date.getUTCHours()).padStart(2, "0");
-  const mm = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+interface SeriesMeta {
+  key: ActivitySeriesKey;
+  label: string;
+  shortLabel: string;
+  dotClass: string;
+  textClass: string;
+  gradSuffix: string;
+  startColor: string;
+  endColor: string;
 }
 
-function formatBucketTooltip(bucket: string): string {
-  const date = new Date(bucket);
-  if (Number.isNaN(date.getTime())) {
-    return bucket;
-  }
-  return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
+const SERIES_META: Record<ActivitySeriesKey, SeriesMeta> = {
+  info: {
+    key: "info",
+    label: "Info",
+    shortLabel: "Info",
+    dotClass: "bg-[#9B8CFF] shadow-[0_0_8px_rgba(155,140,255,0.65)]",
+    textClass: "text-[#CFC7FF]",
+    gradSuffix: "info",
+    startColor: "#C4B5FD",
+    endColor: "#7C3AED",
+  },
+  completed: {
+    key: "completed",
+    label: "Completed",
+    shortLabel: "Done",
+    dotClass: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]",
+    textClass: "text-emerald-300",
+    gradSuffix: "done",
+    startColor: "#6EE7B7",
+    endColor: "#059669",
+  },
+  waitingApproval: {
+    key: "waitingApproval",
+    label: "Waiting",
+    shortLabel: "Waiting",
+    dotClass: "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.65)]",
+    textClass: "text-amber-300",
+    gradSuffix: "wait",
+    startColor: "#FCD34D",
+    endColor: "#D97706",
+  },
+  blockedOrError: {
+    key: "blockedOrError",
+    label: "Blocked/Error",
+    shortLabel: "Blocked/Err",
+    dotClass: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.65)]",
+    textClass: "text-rose-300",
+    gradSuffix: "err",
+    startColor: "#FDA4AF",
+    endColor: "#E11D48",
+  },
+};
+
+const TIME_WINDOWS: readonly TimeWindowHours[] = [6, 12, 24];
 
 export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) {
+  const reactId = useId();
+  const idPrefix = `ts-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const bucketRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const [windowHours, setWindowHours] = useState<TimeWindowHours>(24);
+  const [visibleSeries, setVisibleSeries] = useState<Record<ActivitySeriesKey, boolean>>({
+    info: true,
+    completed: true,
+    waitingApproval: true,
+    blockedOrError: true,
+  });
   const [hoveredBucket, setHoveredBucket] = useState<string | null>(null);
+  const [pinnedBucket, setPinnedBucket] = useState<string | null>(null);
 
-  const width = 660;
-  const height = 236;
-  const padLeft = 36;
-  const padRight = 14;
-  const padTop = 20;
-  const padBottom = 38;
-  const plotWidth = width - padLeft - padRight;
-  const plotHeight = height - padTop - padBottom;
+  const buckets = useMemo(() => buildContinuousTimeSeries(data, windowHours), [data, windowHours]);
 
-  const maxVal = Math.max(
-    1,
-    ...data.map((d) => {
-      const infoCount = Math.max(
-        0,
-        d.totalEvents - d.completed - d.waitingApproval - d.blockedOrError,
-      );
-      return Math.max(d.completed, d.waitingApproval, d.blockedOrError, infoCount);
-    }),
+  const summary = useMemo(
+    () => summarizeTimeSeries(buckets, visibleSeries),
+    [buckets, visibleSeries],
   );
 
-  const yTicks = [0, Math.ceil(maxVal / 2), maxVal];
-  const slotWidth = data.length > 0 ? plotWidth / data.length : plotWidth;
-  const hoveredPoint = data.find((d) => d.bucket === hoveredBucket) ?? null;
+  const localTz = useMemo(() => getLocalTimezoneShort(), []);
+
+  const { niceMax, ticks: yTicks } = useMemo(
+    () => computeNiceScale(summary.peakValue, 4),
+    [summary.peakValue],
+  );
+
+  const width = 680;
+  const height = 236;
+  const padLeft = 36;
+  const padRight = 16;
+  const padTop = 26;
+  const padBottom = 36;
+  const plotWidth = width - padLeft - padRight;
+  const plotHeight = height - padTop - padBottom;
+  const baselineY = padTop + plotHeight;
+
+  const slotWidth = buckets.length > 0 ? plotWidth / buckets.length : plotWidth;
+  const activeBucketKey = hoveredBucket ?? pinnedBucket;
+  const activeIndex =
+    activeBucketKey !== null ? buckets.findIndex((b) => b.bucket === activeBucketKey) : -1;
+  const activePoint = activeIndex >= 0 ? (buckets[activeIndex] ?? null) : null;
+  const isPinnedActive = activePoint !== null && pinnedBucket === activePoint.bucket;
+
+  const trendPoints = useMemo(() => {
+    return buckets.map((bucket, index) => {
+      const visibleTotal = getVisibleBucketTotal(bucket, visibleSeries);
+      const x = padLeft + index * slotWidth + slotWidth / 2;
+      const y = baselineY - (visibleTotal / niceMax) * plotHeight;
+      return { x, y, total: visibleTotal };
+    });
+  }, [buckets, visibleSeries, niceMax, slotWidth, baselineY, plotHeight]);
+
+  const { linePath, areaPath } = useMemo(
+    () => buildMonotoneTrendPath(trendPoints, padTop, baselineY),
+    [trendPoints, baselineY],
+  );
+
+  const tickStride = windowHours === 6 ? 1 : windowHours === 12 ? 2 : 4;
+  const peakIndex = summary.peakBucket
+    ? buckets.findIndex((b) => b.bucket === summary.peakBucket?.bucket)
+    : -1;
+  const barRadius = windowHours === 24 ? 3.5 : 5;
+  const barWidth = Math.max(
+    6,
+    Math.min(28, slotWidth * (windowHours === 24 ? 0.54 : windowHours === 12 ? 0.42 : 0.3)),
+  );
+  const trackWidth = Math.min(slotWidth - 3, barWidth + (windowHours === 24 ? 6 : 12));
+
+  const nonEmptyBuckets = useMemo(() => buckets.filter((b) => b.totalEvents > 0), [buckets]);
+
+  const activeCenterPct =
+    activeIndex >= 0 && buckets.length > 0
+      ? ((padLeft + activeIndex * slotWidth + slotWidth / 2) / width) * 100
+      : 50;
+  const tooltipAlignStyle =
+    activeCenterPct < 24
+      ? { left: `${activeCenterPct}%`, transform: "translateX(0%)" }
+      : activeCenterPct > 76
+        ? { left: `${activeCenterPct}%`, transform: "translateX(-100%)" }
+        : { left: `${activeCenterPct}%`, transform: "translateX(-50%)" };
+
+  function handleWindowChange(next: TimeWindowHours): void {
+    setWindowHours(next);
+    setHoveredBucket(null);
+    setPinnedBucket(null);
+  }
+
+  function handleToggleSeries(key: ActivitySeriesKey): void {
+    setVisibleSeries((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  }
+
+  function handleBucketKeyDown(index: number, event: KeyboardEvent<HTMLButtonElement>): void {
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      const next = Math.min(buckets.length - 1, index + 1);
+      bucketRefs.current[next]?.focus();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      const prev = Math.max(0, index - 1);
+      bucketRefs.current[prev]?.focus();
+    } else if (event.key === "Escape") {
+      setHoveredBucket(null);
+      setPinnedBucket(null);
+    }
+  }
+
+  function handleContainerKeyDown(event: KeyboardEvent<HTMLElement>): void {
+    if (event.key === "Escape" && (hoveredBucket !== null || pinnedBucket !== null)) {
+      setHoveredBucket(null);
+      setPinnedBucket(null);
+    }
+  }
 
   return (
     <section
       data-testid="activity-timeseries-chart"
+      aria-label="Activity Over Time"
+      onKeyDown={handleContainerKeyDown}
       className="h-full rounded-3xl bento-card p-5 flex flex-col justify-between gap-3"
     >
+      {/* Header + Window Switcher (native radios so bucket buttons remain first buttons) */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-base font-semibold tracking-tight text-white">Activity Over Time</h3>
           <p className="text-xs text-zinc-400">
-            Hatched capacity tracks with activity, completed, waiting, and blocked or error bursts
+            Continuous {windowHours}h event volume with stacked status breakdown and trend overlay
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 rounded-full border border-white/[0.06] bg-[#0B0C10] px-3 py-1.5 text-[11px] font-mono text-zinc-300">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#9B8CFF] shadow-[0_0_8px_rgba(155,140,255,0.7)]" />
-            Activity
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-            Completed
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.7)]" />
-            Waiting
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.7)]" />
-            Blocked/Error
-          </span>
-        </div>
+
+        <fieldset className="inline-flex items-center rounded-full border border-white/[0.08] bg-[#0B0C10] p-0.5 text-[11px] font-mono">
+          <legend className="sr-only">Time window</legend>
+          {TIME_WINDOWS.map((hours) => (
+            <label
+              key={hours}
+              className="cursor-pointer select-none rounded-full px-2.5 py-1 text-zinc-400 transition-colors hover:text-zinc-200 has-[:checked]:bg-white/12 has-[:checked]:text-white has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-[#9B8CFF]/80"
+            >
+              <input
+                type="radio"
+                name={`${idPrefix}-window`}
+                value={hours}
+                checked={windowHours === hours}
+                onChange={() => handleWindowChange(hours)}
+                className="sr-only"
+              />
+              {hours}H
+            </label>
+          ))}
+        </fieldset>
       </div>
 
-      {data.length === 0 ? (
+      {/* Interactive Series Filter Legend (native checkboxes) */}
+      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+        {ACTIVITY_SERIES_ORDER.map((key) => {
+          const meta = SERIES_META[key];
+          const checked = visibleSeries[key];
+          const count = summary.seriesTotals[key];
+          return (
+            <label
+              key={key}
+              className={`cursor-pointer select-none inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-all has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-[#9B8CFF]/80 ${
+                checked
+                  ? "border-white/[0.1] bg-[#0B0C10] text-zinc-200 hover:border-white/20"
+                  : "border-white/[0.05] bg-transparent text-zinc-500 opacity-60 hover:opacity-85"
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => handleToggleSeries(key)}
+                className="sr-only"
+              />
+              <span
+                className={`h-2 w-2 rounded-full transition-opacity ${meta.dotClass} ${
+                  checked ? "opacity-100" : "opacity-35 shadow-none"
+                }`}
+              />
+              <span>{meta.label}</span>
+              <span className="tabular-nums text-zinc-400">{count}</span>
+            </label>
+          );
+        })}
+      </div>
+
+      {buckets.length === 0 ? (
         <div className="h-56 flex items-center justify-center rounded-2xl border border-dashed border-white/[0.08] hatch-track text-xs font-mono text-zinc-500">
           No telemetry buckets recorded yet. Run a Checker scan or approve a task.
         </div>
       ) : (
-        <div className="relative">
+        <figure className="relative m-0">
           <svg
             viewBox={`0 0 ${width} ${height}`}
             role="img"
-            aria-label="Activity Over Time Chart"
+            aria-label={`Activity Over Time chart covering ${windowHours} hours with ${summary.totalEvents} visible events`}
             className="w-full h-56 overflow-visible"
           >
             <defs>
-              <linearGradient id="ts-grad-info" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#C4B5FD" />
-                <stop offset="100%" stopColor="#7C3AED" stopOpacity="0.45" />
-              </linearGradient>
-              <linearGradient id="ts-grad-done" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#6EE7B7" />
-                <stop offset="100%" stopColor="#059669" stopOpacity="0.45" />
-              </linearGradient>
-              <linearGradient id="ts-grad-wait" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#FCD34D" />
-                <stop offset="100%" stopColor="#D97706" stopOpacity="0.45" />
-              </linearGradient>
-              <linearGradient id="ts-grad-err" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#FDA4AF" />
-                <stop offset="100%" stopColor="#E11D48" stopOpacity="0.45" />
+              {ACTIVITY_SERIES_ORDER.map((key) => {
+                const meta = SERIES_META[key];
+                return (
+                  <linearGradient
+                    key={key}
+                    id={`${idPrefix}-grad-${meta.gradSuffix}`}
+                    x1="0"
+                    y1="0"
+                    x2="0"
+                    y2="1"
+                  >
+                    <stop offset="0%" stopColor={meta.startColor} />
+                    <stop offset="100%" stopColor={meta.endColor} stopOpacity="0.65" />
+                  </linearGradient>
+                );
+              })}
+              <linearGradient id={`${idPrefix}-area-grad`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#9B8CFF" stopOpacity="0.16" />
+                <stop offset="100%" stopColor="#9B8CFF" stopOpacity="0" />
               </linearGradient>
               <pattern
-                id="ts-hatch"
+                id={`${idPrefix}-hatch`}
                 width="8"
                 height="8"
                 patternUnits="userSpaceOnUse"
@@ -129,14 +316,21 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
                   y1="0"
                   x2="0"
                   y2="8"
-                  stroke="rgba(255,255,255,0.065)"
-                  strokeWidth="2"
+                  stroke="rgba(255,255,255,0.06)"
+                  strokeWidth="1.5"
                 />
               </pattern>
+              <clipPath id={`${idPrefix}-plot-clip`}>
+                <path
+                  d={`M ${padLeft} ${padTop} H ${padLeft + plotWidth} V ${baselineY} H ${padLeft} Z`}
+                />
+              </clipPath>
             </defs>
 
+            {/* Horizontal gridlines & Y-axis ticks */}
             {yTicks.map((tick) => {
-              const y = padTop + plotHeight - (tick / maxVal) * plotHeight;
+              const y = baselineY - (tick / niceMax) * plotHeight;
+              const isBaseline = tick === 0;
               return (
                 <g key={tick}>
                   <line
@@ -144,14 +338,14 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
                     y1={y}
                     x2={width - padRight}
                     y2={y}
-                    stroke="rgba(255,255,255,0.06)"
-                    strokeDasharray="3 4"
+                    stroke={isBaseline ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.06)"}
+                    strokeDasharray={isBaseline ? undefined : "3 4"}
                   />
                   <text
                     x={padLeft - 8}
-                    y={y + 4}
+                    y={y + 3.5}
                     textAnchor="end"
-                    className="fill-zinc-500 text-[10px] font-mono"
+                    className="fill-zinc-500 text-[10px] font-mono tabular-nums"
                   >
                     {tick}
                   </text>
@@ -159,72 +353,170 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
               );
             })}
 
-            {data.map((point, index) => {
-              const groupX = padLeft + index * slotWidth;
-              const barGroupWidth = Math.min(68, slotWidth * 0.76);
-              const barStartX = groupX + (slotWidth - barGroupWidth) / 2;
-              const singleBarWidth = Math.max(5, (barGroupWidth - 9) / 4);
-
-              const infoCount = Math.max(
-                0,
-                point.totalEvents - point.completed - point.waitingApproval - point.blockedOrError,
+            {/* Day boundary divider at local midnight */}
+            {buckets.map((bucket, index) => {
+              if (!bucket.isMidnightLocal) return null;
+              const boundaryX = padLeft + index * slotWidth;
+              return (
+                <g key={`day-${bucket.bucket}`}>
+                  <line
+                    x1={boundaryX}
+                    y1={padTop - 8}
+                    x2={boundaryX}
+                    y2={baselineY}
+                    stroke="rgba(155,140,255,0.22)"
+                    strokeDasharray="2 3"
+                  />
+                  <text
+                    x={boundaryX + 4}
+                    y={padTop - 10}
+                    className="fill-[#B7ADFF] text-[9px] font-mono"
+                  >
+                    {formatDateShortLocal(bucket.bucket)}
+                  </text>
+                </g>
               );
-              const infoH = (infoCount / maxVal) * plotHeight;
-              const completedH = (point.completed / maxVal) * plotHeight;
-              const waitingH = (point.waitingApproval / maxVal) * plotHeight;
-              const blockedH = (point.blockedOrError / maxVal) * plotHeight;
+            })}
 
-              const isHovered = hoveredBucket === point.bucket;
-              const labelText = formatBucketLabel(point.bucket);
+            {/* Trend area sheen (clamped inside plot bounds) */}
+            {areaPath && (
+              <path
+                d={areaPath}
+                fill={`url(#${idPrefix}-area-grad)`}
+                clipPath={`url(#${idPrefix}-plot-clip)`}
+                className="pointer-events-none"
+              />
+            )}
+
+            {/* Hatched capacity tracks & stacked bars */}
+            {buckets.map((bucket, index) => {
+              const centerX = padLeft + index * slotWidth + slotWidth / 2;
+              const trackX = centerX - trackWidth / 2;
+              const barX = centerX - barWidth / 2;
+              const visibleTotal = getVisibleBucketTotal(bucket, visibleSeries);
+              const isActive = activeIndex === index;
+              const isEmpty = visibleTotal === 0;
+              const segments = computeStackedSegments(
+                bucket,
+                visibleSeries,
+                niceMax,
+                padTop,
+                plotHeight,
+                1.5,
+                4,
+              );
 
               return (
-                <g key={point.bucket}>
-                  {/* Hatched background track per bucket (Solis/Image 2 inspired) */}
+                <g key={bucket.bucket}>
                   <rect
-                    x={barStartX - 4}
+                    x={trackX}
                     y={padTop}
-                    width={barGroupWidth + 8}
+                    width={trackWidth}
                     height={plotHeight}
-                    fill={isHovered ? "rgba(155, 140, 255, 0.08)" : "url(#ts-hatch)"}
-                    stroke={isHovered ? "rgba(155, 140, 255, 0.3)" : "rgba(255,255,255,0.04)"}
-                    rx={8}
+                    rx={barRadius + 2}
+                    fill={isActive ? "rgba(155,140,255,0.10)" : `url(#${idPrefix}-hatch)`}
+                    stroke={isActive ? "rgba(155,140,255,0.45)" : "rgba(255,255,255,0.035)"}
+                    opacity={isActive ? 1 : isEmpty ? 0.42 : 0.9}
+                    className="transition-opacity duration-150 motion-reduce:transition-none"
                   />
-                  <rect
-                    x={barStartX}
-                    y={padTop + plotHeight - infoH}
-                    width={singleBarWidth}
-                    height={Math.max(infoH, infoCount > 0 ? 6 : 0)}
-                    fill="url(#ts-grad-info)"
-                    rx={4}
-                  />
-                  <rect
-                    x={barStartX + singleBarWidth + 3}
-                    y={padTop + plotHeight - completedH}
-                    width={singleBarWidth}
-                    height={Math.max(completedH, point.completed > 0 ? 6 : 0)}
-                    fill="url(#ts-grad-done)"
-                    rx={4}
-                  />
-                  <rect
-                    x={barStartX + (singleBarWidth + 3) * 2}
-                    y={padTop + plotHeight - waitingH}
-                    width={singleBarWidth}
-                    height={Math.max(waitingH, point.waitingApproval > 0 ? 6 : 0)}
-                    fill="url(#ts-grad-wait)"
-                    rx={4}
-                  />
-                  <rect
-                    x={barStartX + (singleBarWidth + 3) * 3}
-                    y={padTop + plotHeight - blockedH}
-                    width={singleBarWidth}
-                    height={Math.max(blockedH, point.blockedOrError > 0 ? 6 : 0)}
-                    fill="url(#ts-grad-err)"
-                    rx={4}
-                  />
-                  {isHovered && (
+
+                  {isActive && (
+                    <line
+                      x1={centerX}
+                      y1={padTop}
+                      x2={centerX}
+                      y2={baselineY}
+                      stroke="rgba(196,181,253,0.35)"
+                      strokeDasharray="2 3"
+                    />
+                  )}
+
+                  {segments.map((seg) => (
                     <rect
-                      x={groupX + slotWidth / 2 - 22}
-                      y={height - 24}
+                      key={seg.key}
+                      x={barX}
+                      y={seg.y}
+                      width={barWidth}
+                      height={seg.height}
+                      rx={barRadius}
+                      fill={`url(#${idPrefix}-grad-${SERIES_META[seg.key].gradSuffix})`}
+                      className="transition-[y,height] duration-200 ease-out motion-reduce:transition-none"
+                    />
+                  ))}
+                </g>
+              );
+            })}
+
+            {/* Monotone cubic volume trend spline */}
+            {linePath && (
+              <path
+                d={linePath}
+                fill="none"
+                stroke="rgba(226,220,255,0.58)"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                clipPath={`url(#${idPrefix}-plot-clip)`}
+                className="pointer-events-none"
+              />
+            )}
+
+            {/* Idle peak badge */}
+            {activeIndex < 0 &&
+              peakIndex >= 0 &&
+              summary.peakValue > 0 &&
+              trendPoints[peakIndex] && (
+                <g className="pointer-events-none">
+                  <text
+                    x={trendPoints[peakIndex].x}
+                    y={Math.max(12, trendPoints[peakIndex].y - 8)}
+                    textAnchor="middle"
+                    className="fill-zinc-300 text-[9px] font-mono tabular-nums font-semibold"
+                  >
+                    Peak {summary.peakValue}
+                  </text>
+                </g>
+              )}
+
+            {/* Active point indicator ring */}
+            {activeIndex >= 0 && trendPoints[activeIndex] && (
+              <g className="pointer-events-none">
+                <circle
+                  cx={trendPoints[activeIndex].x}
+                  cy={trendPoints[activeIndex].y}
+                  r={6.5}
+                  fill="rgba(155,140,255,0.28)"
+                />
+                <circle
+                  cx={trendPoints[activeIndex].x}
+                  cy={trendPoints[activeIndex].y}
+                  r={3.5}
+                  fill="#ffffff"
+                  stroke="#7C3AED"
+                  strokeWidth={1.5}
+                />
+              </g>
+            )}
+
+            {/* Collision-free X-axis labels */}
+            {buckets.map((bucket, index) => {
+              const centerX = padLeft + index * slotWidth + slotWidth / 2;
+              const isActive = activeIndex === index;
+              const isRegularTick = index % tickStride === 0 || bucket.isLatest;
+              const isNearActive = activeIndex >= 0 && Math.abs(index - activeIndex) <= 1;
+
+              if (!isActive && (!isRegularTick || isNearActive)) {
+                return null;
+              }
+
+              const labelText =
+                bucket.isLatest && !isActive ? "Now" : formatHourLocal(bucket.bucket);
+
+              return (
+                <g key={`x-${bucket.bucket}`}>
+                  {isActive && (
+                    <rect
+                      x={centerX - 22}
+                      y={height - 23}
                       width={44}
                       height={18}
                       rx={9}
@@ -232,13 +524,15 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
                     />
                   )}
                   <text
-                    x={groupX + slotWidth / 2}
-                    y={height - 11}
+                    x={centerX}
+                    y={height - 10.5}
                     textAnchor="middle"
                     className={
-                      isHovered
-                        ? "fill-[#090A0D] text-[10px] font-mono font-bold"
-                        : "fill-zinc-400 text-[10px] font-mono"
+                      isActive
+                        ? "fill-[#090A0D] text-[10px] font-mono font-bold tabular-nums"
+                        : bucket.isLatest
+                          ? "fill-zinc-300 text-[10px] font-mono font-medium"
+                          : "fill-zinc-500 text-[10px] font-mono tabular-nums"
                     }
                   >
                     {labelText}
@@ -247,6 +541,8 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
               );
             })}
           </svg>
+
+          {/* Interactive overlay hit targets (keyboard navigable) */}
           <div
             className="absolute flex"
             style={{
@@ -256,48 +552,128 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
               bottom: `${(padBottom / height) * 100}%`,
             }}
           >
-            {data.map((point) => (
-              <button
-                key={point.bucket}
-                type="button"
-                aria-label={`${point.bucket}: ${point.completed} completed, ${point.waitingApproval} waiting, ${point.blockedOrError} blocked or error`}
-                onMouseEnter={() => setHoveredBucket(point.bucket)}
-                onMouseLeave={() => setHoveredBucket(null)}
-                onFocus={() => setHoveredBucket(point.bucket)}
-                onBlur={() => setHoveredBucket(null)}
-                className="flex-1 h-full bg-transparent cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#9B8CFF]/70 rounded-lg"
-              />
-            ))}
+            {buckets.map((point, index) => {
+              const visibleTotal = getVisibleBucketTotal(point, visibleSeries);
+              return (
+                <button
+                  key={point.bucket}
+                  ref={(el) => {
+                    bucketRefs.current[index] = el;
+                  }}
+                  type="button"
+                  data-testid={`timeseries-bucket-${index}`}
+                  aria-label={`${formatBucketRangeLocal(point.bucket)}: ${visibleTotal} visible events (${point.info} info, ${point.completed} completed, ${point.waitingApproval} waiting, ${point.blockedOrError} blocked or error)`}
+                  onMouseEnter={() => setHoveredBucket(point.bucket)}
+                  onMouseLeave={() => setHoveredBucket(null)}
+                  onFocus={() => setHoveredBucket(point.bucket)}
+                  onBlur={() => setHoveredBucket(null)}
+                  onClick={() =>
+                    setPinnedBucket((prev) => (prev === point.bucket ? null : point.bucket))
+                  }
+                  onKeyDown={(event) => handleBucketKeyDown(index, event)}
+                  className="flex-1 h-full bg-transparent cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#9B8CFF]/70 rounded-md"
+                />
+              );
+            })}
           </div>
 
-          {/* Crisp Solis-style floating white callout tooltip */}
-          {hoveredPoint && (
+          {/* Zero-CLS floating obsidian callout tooltip */}
+          {activePoint && (
             <div
               data-testid="timeseries-tooltip"
-              className="mt-2 rounded-2xl bg-white text-zinc-950 px-4 py-2.5 text-xs font-mono shadow-[0_14px_35px_rgba(0,0,0,0.45)] flex flex-wrap items-center justify-between gap-3"
+              style={tooltipAlignStyle}
+              className="pointer-events-none absolute top-0 z-20 min-w-[216px] rounded-2xl border border-white/15 bg-[#161822]/96 backdrop-blur-md px-3.5 py-2.5 text-[11px] font-mono text-zinc-100 shadow-[0_18px_40px_rgba(0,0,0,0.6)]"
             >
-              <span className="font-bold text-zinc-900">
-                {formatBucketTooltip(hoveredPoint.bucket)}
-              </span>
-              <div className="flex flex-wrap items-center gap-3 tabular-nums">
-                <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Done: {hoveredPoint.completed}
+              <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-white/[0.08]">
+                <span className="font-semibold text-white whitespace-nowrap">
+                  {formatBucketRangeLocal(activePoint.bucket)}
                 </span>
-                <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" />
-                  Waiting: {hoveredPoint.waitingApproval}
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-rose-700 font-semibold">
-                  <span className="h-2 w-2 rounded-full bg-rose-500" />
-                  Blocked/Err: {hoveredPoint.blockedOrError}
-                </span>
-                <span className="text-zinc-500">Total: {hoveredPoint.totalEvents}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isPinnedActive && (
+                    <span className="rounded-full border border-[#9B8CFF]/40 bg-[#9B8CFF]/15 px-1.5 py-0.5 text-[9px] uppercase text-[#DAD3FF]">
+                      Pinned
+                    </span>
+                  )}
+                  <span className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] tabular-nums text-zinc-200">
+                    {activePoint.totalEvents}
+                  </span>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 tabular-nums">
+                {ACTIVITY_SERIES_ORDER.map((key) => {
+                  const meta = SERIES_META[key];
+                  const val = activePoint[key];
+                  return (
+                    <div
+                      key={key}
+                      className={`flex items-center justify-between gap-2 ${
+                        val > 0 ? "text-zinc-100" : "text-zinc-500"
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${meta.dotClass} ${
+                            val > 0 ? "opacity-100" : "opacity-40 shadow-none"
+                          }`}
+                        />
+                        {meta.shortLabel}
+                      </span>
+                      <span className={val > 0 ? `font-semibold ${meta.textClass}` : ""}>
+                        {val}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
-        </div>
+
+          {/* Accessible semantic data table alternative */}
+          <table className="sr-only">
+            <caption>Activity over time ({windowHours} hour window)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Hour</th>
+                <th scope="col">Total</th>
+                <th scope="col">Info</th>
+                <th scope="col">Completed</th>
+                <th scope="col">Waiting</th>
+                <th scope="col">Blocked/Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {nonEmptyBuckets.map((b) => (
+                <tr key={b.bucket}>
+                  <td>{formatBucketRangeLocal(b.bucket)}</td>
+                  <td>{b.totalEvents}</td>
+                  <td>{b.info}</td>
+                  <td>{b.completed}</td>
+                  <td>{b.waitingApproval}</td>
+                  <td>{b.blockedOrError}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </figure>
       )}
+
+      {/* Summary Footer Strip */}
+      <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+        <div className="flex flex-wrap items-center gap-2 tabular-nums">
+          <span className="rounded-full border border-white/[0.08] bg-[#0B0C10] px-2.5 py-0.5 text-zinc-200">
+            Total: {summary.totalEvents}
+          </span>
+          {summary.peakBucket && summary.peakValue > 0 && (
+            <span className="rounded-full border border-[#9B8CFF]/25 bg-[#9B8CFF]/10 px-2.5 py-0.5 text-[#DAD3FF]">
+              Peak: {summary.peakValue} @ {formatHourLocal(summary.peakBucket.bucket)}
+            </span>
+          )}
+          <span className="rounded-full border border-white/[0.08] bg-[#0B0C10] px-2.5 py-0.5 text-zinc-400">
+            Active: {summary.activeBuckets}/{buckets.length || windowHours}h
+          </span>
+        </div>
+        <span className="text-zinc-500">Local ({localTz}) - Hover or arrow keys</span>
+      </div>
     </section>
   );
 }

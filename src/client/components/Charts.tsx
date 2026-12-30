@@ -960,9 +960,12 @@ export function OutcomeCategoryChart({ data }: OutcomeCategoryChartProps) {
 
 /* NexusX Participants Arc + Image 2 Segmented Tick Meter */
 export function FleetHealthGauge({ kpis }: { kpis: OverviewKpis | null }) {
+  const reactId = useId();
+  const gradId = `gauge-arc-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const totalBots = kpis ? kpis.activeBotsCount + kpis.idleBotsCount + kpis.errorBotsCount : 0;
   const healthyBots = kpis ? kpis.activeBotsCount + kpis.idleBotsCount : 0;
-  const readinessRatio = totalBots > 0 ? healthyBots / totalBots : 1;
+  const hasFleetData = kpis !== null && totalBots > 0;
+  const readinessRatio = hasFleetData ? healthyBots / totalBots : 0;
 
   const totalWork = kpis
     ? kpis.doneCount + kpis.waitingApprovalCount + kpis.queuedApprovalCount + kpis.rejectedCount
@@ -984,7 +987,7 @@ export function FleetHealthGauge({ kpis }: { kpis: OverviewKpis | null }) {
           <p className="text-xs text-zinc-400">Bot health arc & completion meter</p>
         </div>
         <span className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-0.5 text-[11px] font-mono text-emerald-200 tabular-nums">
-          {Math.round(readinessRatio * 100)}%
+          {hasFleetData ? `${Math.round(readinessRatio * 100)}%` : "--"}
         </span>
       </div>
 
@@ -993,7 +996,7 @@ export function FleetHealthGauge({ kpis }: { kpis: OverviewKpis | null }) {
         <div className="relative w-52 h-28">
           <svg viewBox="0 0 220 120" className="w-full h-full" aria-hidden="true">
             <defs>
-              <linearGradient id="gauge-arc-grad" x1="0" y1="0" x2="1" y2="0">
+              <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
                 <stop offset="0%" stopColor="#34D399" />
                 <stop offset="52%" stopColor="#9B8CFF" />
                 <stop offset="100%" stopColor="#FBBF24" />
@@ -1009,7 +1012,7 @@ export function FleetHealthGauge({ kpis }: { kpis: OverviewKpis | null }) {
             <path
               d="M 22 108 A 88 88 0 0 1 198 108"
               fill="none"
-              stroke="url(#gauge-arc-grad)"
+              stroke={`url(#${gradId})`}
               strokeWidth="12"
               strokeLinecap="round"
               pathLength={100}
@@ -1018,7 +1021,7 @@ export function FleetHealthGauge({ kpis }: { kpis: OverviewKpis | null }) {
           </svg>
           <div className="absolute inset-x-0 bottom-1 flex flex-col items-center text-center">
             <span className="text-3xl font-bold font-mono tabular-nums text-white leading-none">
-              {healthyBots}/{totalBots || 7}
+              {hasFleetData ? `${healthyBots}/${totalBots}` : "--"}
             </span>
             <span className="mt-1 text-[11px] font-mono text-zinc-400">Bots Online</span>
           </div>

@@ -18,6 +18,9 @@ function parseRoute(pathname: string): AppRoute {
   return "/";
 }
 
+const REFRESH_COALESCE_MS = 150;
+const REFRESH_MAX_WAIT_MS = 600;
+
 export function App() {
   const [route, setRoute] = useState<AppRoute>(() =>
     typeof window !== "undefined" ? parseRoute(window.location.pathname) : "/",
@@ -28,22 +31,53 @@ export function App() {
   const [refreshSignal, setRefreshSignal] = useState(0);
 
   const refreshTimerRef = useRef<number | null>(null);
+  const maxWaitTimerRef = useRef<number | null>(null);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const overviewReqIdRef = useRef(0);
 
-  const fetchOverview = useCallback(async () => {
+  const fetchOverview = useCallback(async (showSpinner = false) => {
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
+    const reqId = ++overviewReqIdRef.current;
+
+    if (showSpinner) {
+      setOverviewLoading(true);
+    }
+
     try {
       setOverviewError(null);
-      const data = await apiClient.getOverview();
-      setOverview(data);
+      const data = await apiClient.getOverview(controller.signal);
+      if (reqId === overviewReqIdRef.current) {
+        setOverview(data);
+      }
     } catch (err) {
-      setOverviewError(err instanceof Error ? err.message : "Failed to fetch overview telemetry.");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (reqId === overviewReqIdRef.current) {
+        setOverviewError(
+          err instanceof Error ? err.message : "Failed to fetch overview telemetry.",
+        );
+      }
     } finally {
-      setOverviewLoading(false);
+      if (reqId === overviewReqIdRef.current) {
+        setOverviewLoading(false);
+      }
     }
   }, []);
 
   const triggerGlobalRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+    if (maxWaitTimerRef.current !== null) {
+      window.clearTimeout(maxWaitTimerRef.current);
+      maxWaitTimerRef.current = null;
+    }
     setRefreshSignal((prev) => prev + 1);
-    void fetchOverview();
+    void fetchOverview(false);
   }, [fetchOverview]);
 
   const scheduleCoalescedRefresh = useCallback(() => {
@@ -51,16 +85,25 @@ export function App() {
       window.clearTimeout(refreshTimerRef.current);
     }
     refreshTimerRef.current = window.setTimeout(() => {
-      refreshTimerRef.current = null;
       triggerGlobalRefresh();
-    }, 150);
+    }, REFRESH_COALESCE_MS);
+
+    if (maxWaitTimerRef.current === null) {
+      maxWaitTimerRef.current = window.setTimeout(() => {
+        triggerGlobalRefresh();
+      }, REFRESH_MAX_WAIT_MS);
+    }
   }, [triggerGlobalRefresh]);
 
   useEffect(() => {
-    void fetchOverview();
+    void fetchOverview(true);
     return () => {
+      overviewAbortRef.current?.abort();
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
+      }
+      if (maxWaitTimerRef.current !== null) {
+        window.clearTimeout(maxWaitTimerRef.current);
       }
     };
   }, [fetchOverview]);
@@ -100,20 +143,20 @@ export function App() {
   });
 
   return (
-    <ErrorBoundary>
-      <Layout
-        currentRoute={route}
-        onNavigate={navigate}
-        sseStatus={sseStatus}
-        lastEventAt={lastEventAt}
-        kpis={overview?.kpis ?? null}
-      >
+    <Layout
+      currentRoute={route}
+      onNavigate={navigate}
+      sseStatus={sseStatus}
+      lastEventAt={lastEventAt}
+      kpis={overview?.kpis ?? null}
+    >
+      <ErrorBoundary key={route}>
         {route === "/" && (
           <OverviewPage
             overview={overview}
             loading={overviewLoading}
             error={overviewError}
-            onRefresh={() => void fetchOverview()}
+            onRefresh={() => void fetchOverview(true)}
           />
         )}
         {route === "/fleet" && (
@@ -130,7 +173,7 @@ export function App() {
             recentEvents={overview?.recentEvents ?? []}
           />
         )}
-      </Layout>
-    </ErrorBoundary>
+      </ErrorBoundary>
+    </Layout>
   );
 }

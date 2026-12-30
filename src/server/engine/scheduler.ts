@@ -100,10 +100,27 @@ export class SchedulerService {
         return false;
       }
 
-      const nextRunAt = computeNextRunAt(dueRoutine.cronExpression, now);
+      let initialNextRunAt: string;
+      try {
+        initialNextRunAt = computeNextRunAt(dueRoutine.cronExpression, now);
+      } catch (error) {
+        if (error instanceof CronScheduleError) {
+          // Disable unsatisfiable routine so it never starves remaining routines.
+          this.repos.routines.update(dueRoutine.id, { enabled: false, nextRunAt: null });
+          this.telemetry.emitActivity({
+            eventType: "scheduler_error",
+            status: "error",
+            message: `Disabled routine "${dueRoutine.name}" due to invalid schedule: ${error.message}`,
+          });
+          this.telemetry.emitStateChanged("routine", "updated", dueRoutine.id);
+          return false;
+        }
+        throw error;
+      }
+
       this.repos.routines.update(dueRoutine.id, {
         lastRunAt: nowIso,
-        nextRunAt,
+        nextRunAt: initialNextRunAt,
       });
       this.telemetry.emitStateChanged("routine", "updated", dueRoutine.id);
 
@@ -112,6 +129,18 @@ export class SchedulerService {
         triggerType: "scheduled",
         categoryFilter: dueRoutine.categoryFilter,
       });
+
+      // Advance nextRunAt past completion time so long scans cannot immediately starve other routines.
+      const finishedDate = new Date(Math.max(now.getTime(), Date.now()));
+      try {
+        const refreshedNext = computeNextRunAt(dueRoutine.cronExpression, finishedDate);
+        if (Date.parse(initialNextRunAt) < finishedDate.getTime()) {
+          this.repos.routines.update(dueRoutine.id, { nextRunAt: refreshedNext });
+          this.telemetry.emitStateChanged("routine", "updated", dueRoutine.id);
+        }
+      } catch {
+        // Already validated above.
+      }
 
       return true;
     } catch (error) {

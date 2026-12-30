@@ -89,6 +89,11 @@ export function RoutineScheduleEditor({
   const [builder, setBuilder] = useState<ScheduleBuilderState>(() =>
     parseExpressionToBuilderState(value),
   );
+  const [intervalText, setIntervalText] = useState(() => String(builder.intervalValue));
+
+  useEffect(() => {
+    setIntervalText(String(builder.intervalValue));
+  }, [builder.intervalValue]);
 
   // Sync builder mode/controls when `value` changes externally (e.g. preset click or form reset).
   useEffect(() => {
@@ -147,6 +152,9 @@ export function RoutineScheduleEditor({
 
   function handleToggleWeeklyDay(day: number): void {
     const exists = builder.weeklyDays.includes(day);
+    if (exists && builder.weeklyDays.length <= 1) {
+      return;
+    }
     const nextDays = exists
       ? builder.weeklyDays.filter((d) => d !== day)
       : [...builder.weeklyDays, day].sort((a, b) => a - b);
@@ -217,11 +225,19 @@ export function RoutineScheduleEditor({
             type="text"
             inputMode="numeric"
             aria-label="Interval amount"
-            value={String(builder.intervalValue)}
+            value={intervalText}
             onChange={(e) => {
               const digits = e.target.value.replace(/\D/g, "");
-              const parsed = digits ? Math.max(1, Number.parseInt(digits, 10)) : 1;
-              applyBuilderState({ ...builder, mode: "interval", intervalValue: parsed });
+              setIntervalText(digits);
+              if (digits) {
+                const parsed = Math.max(1, Number.parseInt(digits, 10));
+                applyBuilderState({ ...builder, mode: "interval", intervalValue: parsed });
+              }
+            }}
+            onBlur={() => {
+              if (!intervalText) {
+                setIntervalText(String(builder.intervalValue));
+              }
             }}
             className="w-20 h-9 rounded-xl border border-white/10 bg-[#14161C] px-2.5 text-center font-mono text-zinc-100 tabular-nums focus:border-[#9B8CFF] focus:outline-none"
           />

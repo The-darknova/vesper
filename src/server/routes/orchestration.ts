@@ -7,6 +7,7 @@ import type {
 } from "../../shared/api.js";
 import type { CliProvider, RoutineCategoryFilter } from "../../shared/types.js";
 import {
+  isPlainObject,
   validateCronExpression,
   validateCustomCommand,
   validateModelName,
@@ -51,7 +52,7 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       return c.json({ error: "Invalid JSON request body." }, 400);
     }
 
-    if (!rawBody || typeof rawBody !== "object") {
+    if (!isPlainObject(rawBody)) {
       return c.json({ error: "Request body must be a JSON object." }, 400);
     }
 
@@ -131,7 +132,7 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       return c.json({ error: "Invalid JSON request body." }, 400);
     }
 
-    if (!rawBody || typeof rawBody !== "object") {
+    if (!isPlainObject(rawBody)) {
       return c.json({ error: "Request body must be a JSON object." }, 400);
     }
 
@@ -162,17 +163,17 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
 
     const trimmedCron = body.cronExpression.trim();
     const enabled = body.enabled ?? true;
-    let nextRunAt: string | null = null;
-    if (enabled) {
-      try {
-        nextRunAt = computeNextRunAt(trimmedCron);
-      } catch (error) {
-        if (error instanceof CronScheduleError) {
-          return c.json({ error: error.message }, 400);
-        }
-        throw error;
+    let computedNext: string | null = null;
+    try {
+      // Validate satisfiability (e.g. reject Feb 31) even when creating a disabled routine.
+      computedNext = computeNextRunAt(trimmedCron);
+    } catch (error) {
+      if (error instanceof CronScheduleError) {
+        return c.json({ error: error.message }, 400);
       }
+      throw error;
     }
+    const nextRunAt = enabled ? computedNext : null;
 
     const created = deps.repos.routines.create({
       name: body.name.trim(),
@@ -207,7 +208,7 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       return c.json({ error: "Invalid JSON request body." }, 400);
     }
 
-    if (!rawBody || typeof rawBody !== "object") {
+    if (!isPlainObject(rawBody)) {
       return c.json({ error: "Request body must be a JSON object." }, 400);
     }
 
@@ -311,7 +312,7 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       if (rawText.trim().length > 0) {
         try {
           const parsed: unknown = JSON.parse(rawText);
-          if (!parsed || typeof parsed !== "object") {
+          if (!isPlainObject(parsed)) {
             return c.json({ error: "Request body must be a JSON object." }, 400);
           }
           body = parsed as TriggerCheckerRunRequest;

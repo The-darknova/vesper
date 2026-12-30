@@ -54,8 +54,13 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-export function matchesCronField(field: string, value: number, isDayOfWeek = false): boolean {
-  const normalizedValue = isDayOfWeek && value === 0 ? 7 : value;
+function compileCronField(
+  field: string,
+  min: number,
+  max: number,
+  isDayOfWeek = false,
+): Set<number> {
+  const values = new Set<number>();
   const segments = field.split(",");
 
   for (const segment of segments) {
@@ -65,7 +70,9 @@ export function matchesCronField(field: string, value: number, isDayOfWeek = fal
     if (!Number.isFinite(step) || step <= 0) continue;
 
     if (rangePart === "*") {
-      if (value % step === 0) return true;
+      for (let v = min; v <= max; v += step) {
+        values.add(isDayOfWeek && v === 7 ? 0 : v);
+      }
       continue;
     }
 
@@ -73,26 +80,43 @@ export function matchesCronField(field: string, value: number, isDayOfWeek = fal
       const [startStr, endStr] = rangePart.split("-");
       const start = Number.parseInt(startStr ?? "", 10);
       const end = Number.parseInt(endStr ?? "", 10);
-      const candidate =
-        isDayOfWeek && start <= 7 && end <= 7 && value === 0 && start > 0 ? normalizedValue : value;
-      if (candidate >= start && candidate <= end && (candidate - start) % step === 0) {
-        return true;
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      for (let v = Math.max(min, start); v <= Math.min(max, end); v += step) {
+        values.add(isDayOfWeek && v === 7 ? 0 : v);
       }
       continue;
     }
 
     const exact = Number.parseInt(rangePart, 10);
-    if (value === exact || (isDayOfWeek && exact === 7 && value === 0)) {
-      return true;
+    if (!Number.isFinite(exact)) continue;
+    if (stepPartRaw !== undefined) {
+      // Standard cron N/step starts at N and increments through max.
+      for (let v = Math.max(min, exact); v <= max; v += step) {
+        values.add(isDayOfWeek && v === 7 ? 0 : v);
+      }
+    } else if (exact >= min && exact <= max) {
+      values.add(isDayOfWeek && exact === 7 ? 0 : exact);
     }
   }
 
-  return false;
+  return values;
+}
+
+export function matchesCronField(
+  field: string,
+  value: number,
+  isDayOfWeek = false,
+  min = isDayOfWeek ? 0 : 0,
+  max = isDayOfWeek ? 7 : 59,
+): boolean {
+  const compiled = compileCronField(field, min, max, isDayOfWeek);
+  return compiled.has(isDayOfWeek && value === 7 ? 0 : value);
 }
 
 /**
  * Computes the next execution ISO timestamp from `fromDate` for either
  * interval (`every:<N>(s|m|h)`) or 5-field UTC cron (`min hour dom month dow`) schedules.
+ * Uses standard Vixie cron OR semantics when both DOM and DOW are restricted.
  */
 export function computeNextRunAtIso(
   cronExpression: string,
@@ -112,6 +136,28 @@ export function computeNextRunAtIso(
   }
 
   const [minuteField, hourField, domField, monthField, dowField] = parsed.fields;
+  const minuteSet = compileCronField(minuteField, 0, 59);
+  const hourSet = compileCronField(hourField, 0, 23);
+  const domSet = compileCronField(domField, 1, 31);
+  const monthSet = compileCronField(monthField, 1, 12);
+  const dowSet = compileCronField(dowField, 0, 7, true);
+
+  if (
+    minuteSet.size === 0 ||
+    hourSet.size === 0 ||
+    domSet.size === 0 ||
+    monthSet.size === 0 ||
+    dowSet.size === 0
+  ) {
+    return {
+      ok: false,
+      error: `Cron expression matches no valid execution times: ${cronExpression}`,
+    };
+  }
+
+  const domWildcard = domField.trim() === "*";
+  const dowWildcard = dowField.trim() === "*";
+
   const cursor = new Date(fromDate.getTime());
   cursor.setUTCSeconds(0, 0);
   cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
@@ -123,7 +169,7 @@ export function computeNextRunAtIso(
     guard += 1;
 
     const month = cursor.getUTCMonth() + 1;
-    if (!matchesCronField(monthField, month)) {
+    if (!monthSet.has(month)) {
       cursor.setUTCMonth(cursor.getUTCMonth() + 1, 1);
       cursor.setUTCHours(0, 0, 0, 0);
       continue;
@@ -131,20 +177,31 @@ export function computeNextRunAtIso(
 
     const dom = cursor.getUTCDate();
     const dow = cursor.getUTCDay();
-    if (!matchesCronField(domField, dom) || !matchesCronField(dowField, dow, true)) {
+    const domMatch = domSet.has(dom);
+    const dowMatch = dowSet.has(dow);
+    const dayMatches =
+      domWildcard && dowWildcard
+        ? true
+        : domWildcard
+          ? dowMatch
+          : dowWildcard
+            ? domMatch
+            : domMatch || dowMatch;
+
+    if (!dayMatches) {
       cursor.setUTCDate(cursor.getUTCDate() + 1);
       cursor.setUTCHours(0, 0, 0, 0);
       continue;
     }
 
     const hour = cursor.getUTCHours();
-    if (!matchesCronField(hourField, hour)) {
+    if (!hourSet.has(hour)) {
       cursor.setUTCHours(cursor.getUTCHours() + 1, 0, 0, 0);
       continue;
     }
 
     const minute = cursor.getUTCMinutes();
-    if (!matchesCronField(minuteField, minute)) {
+    if (!minuteSet.has(minute)) {
       cursor.setUTCMinutes(cursor.getUTCMinutes() + 1, 0, 0);
       continue;
     }

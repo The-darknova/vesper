@@ -12,6 +12,30 @@ const VALID_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_SSH_HOST_RE = /^[A-Za-z0-9.-]+$/;
 const SHELL_METACHAR_RE = /[;&|$`><'"(){}\n\r\t ]/;
 const MAX_INTERVAL_MS = 365 * 24 * 3_600_000;
+const MAX_CRON_LENGTH = 128;
+const MAX_CRON_SEGMENTS = 32;
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Parses a URL and returns it only if its scheme is `http:` or `https:`.
+ */
+export function toSafeHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -126,7 +150,22 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
   }
 
   if (parsed.protocol === "file:") {
-    const pathname = decodeURIComponent(parsed.pathname).replace(/\/+$/, "");
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
+      return {
+        ok: false,
+        error: "file:// repository URL cannot specify a remote hostname.",
+      };
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return {
+        ok: false,
+        error: "file:// repository URL contains malformed percent-encoding.",
+      };
+    }
+    const pathname = decodedPath.replace(/\/+$/, "");
     if (hasControlChars(pathname) || pathname.startsWith("-")) {
       return {
         ok: false,
@@ -215,6 +254,8 @@ export function parseRepoUrl(rawUrl: string): ValidationResult<ParsedRepoUrl> {
 function validateCronField(field: string, min: number, max: number): boolean {
   if (!field) return false;
   const segments = field.split(",");
+  if (segments.length > MAX_CRON_SEGMENTS) return false;
+  const span = max - min + 1;
   for (const segment of segments) {
     const stepParts = segment.split("/");
     if (stepParts.length > 2) return false;
@@ -225,7 +266,7 @@ function validateCronField(field: string, min: number, max: number): boolean {
     if (stepPart !== undefined) {
       if (!/^\d+$/.test(stepPart)) return false;
       const stepVal = Number.parseInt(stepPart, 10);
-      if (stepVal <= 0) return false;
+      if (stepVal <= 0 || stepVal > span) return false;
     }
 
     if (rangePart === "*") {
@@ -263,6 +304,12 @@ export function validateCronExpression(expression: string): ValidationResult<Par
   const trimmed = expression.trim();
   if (!trimmed) {
     return { ok: false, error: "Schedule expression cannot be empty." };
+  }
+  if (trimmed.length > MAX_CRON_LENGTH) {
+    return {
+      ok: false,
+      error: `Schedule expression must be ${MAX_CRON_LENGTH} characters or fewer.`,
+    };
   }
 
   const intervalMatch = /^every:(\d+)(s|m|h)$/.exec(trimmed);

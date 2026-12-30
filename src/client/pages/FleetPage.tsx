@@ -8,7 +8,7 @@ import {
   Shield,
   Trash2,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { AttributionRule, RepoCategory, Repository } from "../../shared/types.js";
 import { ATTRIBUTION_LABELS, CategoryBadge, formatTimestamp } from "../components/Layout.js";
 import { apiClient } from "../lib/api-client.js";
@@ -60,8 +60,11 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
   const [repos, setRepos] = useState<Repository[]>([]);
   const [reposDir, setReposDir] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
+  const [busyRepoIds, setBusyRepoIds] = useState<Set<string>>(() => new Set());
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
 
   const [url, setUrl] = useState("");
   const [category, setCategory] = useState<RepoCategory>("maintainer");
@@ -72,21 +75,39 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
   const [submitting, setSubmitting] = useState(false);
 
   const loadRepos = useCallback(async () => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    setRefreshing(true);
+
     try {
       setError(null);
       const [data, health] = await Promise.all([
-        apiClient.listRepos(),
-        apiClient.getHealth().catch(() => null),
+        apiClient.listRepos(controller.signal),
+        apiClient.getHealth(controller.signal).catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       setRepos(data);
       if (health?.reposDir) {
         setReposDir(health.reposDir);
       }
     } catch (err) {
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load repositories.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      loadControllerRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -126,7 +147,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
     repoId: string,
     patch: Partial<Pick<Repository, "category" | "attributionRule" | "enabled">>,
   ) => {
-    setBusyRepoId(repoId);
+    setBusyRepoIds((prev) => new Set(prev).add(repoId));
     setError(null);
     try {
       await apiClient.updateRepo(repoId, patch);
@@ -135,12 +156,16 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update repository.");
     } finally {
-      setBusyRepoId(null);
+      setBusyRepoIds((prev) => {
+        const next = new Set(prev);
+        next.delete(repoId);
+        return next;
+      });
     }
   };
 
   const handleInspectGuidelines = async (repoId: string) => {
-    setBusyRepoId(repoId);
+    setBusyRepoIds((prev) => new Set(prev).add(repoId));
     setError(null);
     try {
       await apiClient.inspectRepoGuidelines(repoId);
@@ -149,12 +174,16 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to inspect guidelines.");
     } finally {
-      setBusyRepoId(null);
+      setBusyRepoIds((prev) => {
+        const next = new Set(prev);
+        next.delete(repoId);
+        return next;
+      });
     }
   };
 
   const handleDeleteRepo = async (repoId: string) => {
-    setBusyRepoId(repoId);
+    setBusyRepoIds((prev) => new Set(prev).add(repoId));
     setError(null);
     try {
       await apiClient.deleteRepo(repoId);
@@ -163,7 +192,11 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete repository.");
     } finally {
-      setBusyRepoId(null);
+      setBusyRepoIds((prev) => {
+        const next = new Set(prev);
+        next.delete(repoId);
+        return next;
+      });
     }
   };
 
@@ -184,7 +217,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
           onClick={() => void loadRepos()}
           className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-[#14161C] px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-[#1C1F28] transition-colors"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
           Refresh Fleet
         </button>
       </div>
@@ -385,7 +418,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
         ) : (
           <div className="space-y-3">
             {repos.map((repo) => {
-              const isBusy = busyRepoId === repo.id;
+              const isBusy = busyRepoIds.has(repo.id);
               const slug = `${repo.owner}/${repo.name}`;
               const hasGuidelines = repo.guidelinesSummary.trim().length > 0;
               const isCloneMissing = repo.guidelinesSummary.includes(

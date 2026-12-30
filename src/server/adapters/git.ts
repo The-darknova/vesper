@@ -78,12 +78,40 @@ export class NodeGitAdapter implements GitAdapter {
   }
 
   private async runGit(args: string[], cwd?: string) {
-    return this.runner.runCommand(this.gitBin, args, {
+    return this.runner.runCommand(this.gitBin, ["-c", "core.hooksPath=/dev/null", ...args], {
       cwd,
       env: {
         GIT_TERMINAL_PROMPT: "0",
       },
     });
+  }
+
+  async fetchPrHead(
+    repoPath: string,
+    prNumber: number,
+    localBranch: string,
+  ): Promise<{ ok: boolean; branch: string; stderr: string }> {
+    if (!Number.isInteger(prNumber) || prNumber <= 0) {
+      return { ok: false, branch: localBranch, stderr: `Invalid PR number: ${prNumber}` };
+    }
+    const validated = validateBranchName(localBranch);
+    if (!validated.ok) {
+      return { ok: false, branch: localBranch, stderr: validated.error };
+    }
+    const safeBranch = validated.value;
+    const fetchRes = await this.runGit(
+      ["fetch", "--force", "origin", `pull/${prNumber}/head:${safeBranch}`],
+      repoPath,
+    );
+    if (fetchRes.exitCode !== 0) {
+      return { ok: false, branch: safeBranch, stderr: fetchRes.stderr };
+    }
+    const checkoutRes = await this.runGit(["checkout", safeBranch], repoPath);
+    return {
+      ok: checkoutRes.exitCode === 0,
+      branch: safeBranch,
+      stderr: checkoutRes.stderr,
+    };
   }
 
   async ensureClone(repoUrl: string, destPath: string, branch?: string): Promise<GitCloneResult> {
@@ -280,6 +308,45 @@ export class NodeGitAdapter implements GitAdapter {
     if (statusRes.stdout.trim().length === 0) {
       const headRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
       const sha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+      if (sha) {
+        // Check if local branch has unpushed commits (e.g. agent committed or retry after push failure).
+        const remoteRefRes = await this.runGit(
+          ["rev-parse", "--verify", "--quiet", `origin/${safeBranch}`],
+          repoPath,
+        );
+        let shouldPush = false;
+        if (remoteRefRes.exitCode !== 0) {
+          const baseCheck = await this.runGit(
+            ["rev-list", "--count", `HEAD`, "--not", "--remotes"],
+            repoPath,
+          );
+          shouldPush = Number.parseInt(baseCheck.stdout.trim() || "0", 10) > 0;
+        } else {
+          const aheadRes = await this.runGit(
+            ["rev-list", "--count", `origin/${safeBranch}..HEAD`],
+            repoPath,
+          );
+          shouldPush = Number.parseInt(aheadRes.stdout.trim() || "0", 10) > 0;
+        }
+
+        if (shouldPush) {
+          const pushRes = await this.runGit(["push", "-u", "origin", safeBranch], repoPath);
+          if (pushRes.exitCode === 0) {
+            return {
+              committed: false,
+              pushed: true,
+              commitSha: sha,
+              message: `Pushed existing commit(s) at ${sha} to origin/${safeBranch}.`,
+            };
+          }
+          return {
+            committed: false,
+            pushed: false,
+            commitSha: sha,
+            message: `Local commit ${sha} exists but git push failed: ${pushRes.stderr.trim()}`,
+          };
+        }
+      }
       return {
         committed: false,
         pushed: false,
@@ -456,10 +523,13 @@ export class NodeGitAdapter implements GitAdapter {
       };
     }
 
+    // Fail closed on unexpected exit codes (e.g. missing fork PR refs / exit 128).
     return {
-      hasConflicts: false,
+      hasConflicts: true,
       conflictFiles: [],
-      summary: res.stderr.trim() || `git merge-tree exited with code ${res.exitCode}`,
+      summary:
+        res.stderr.trim() ||
+        `Unable to verify clean merge (git merge-tree exited with code ${res.exitCode}).`,
     };
   }
 

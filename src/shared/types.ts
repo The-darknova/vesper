@@ -58,6 +58,8 @@ export interface Repository {
   localPath: string | null;
   category: RepoCategory;
   guidelinesSummary: string;
+  guidelinesInspected?: boolean;
+  managedCheckout?: boolean;
   attributionRule: AttributionRule;
   defaultBranch: string;
   enabled: boolean;

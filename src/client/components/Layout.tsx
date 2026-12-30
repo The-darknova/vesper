@@ -57,10 +57,10 @@ const NAV_ITEMS: NavItem[] = [
 export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0ms";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  const seconds = ms / 1000;
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remSec = Math.round(seconds % 60);
+  const totalSeconds = Math.round(ms / 1000);
+  if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const remSec = totalSeconds % 60;
   if (minutes < 60) return `${minutes}m ${remSec}s`;
   const hours = Math.floor(minutes / 60);
   const remMin = minutes % 60;

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import type {
   SubprocessOptions,
   SubprocessResult,
@@ -28,12 +28,37 @@ function buildSpawnTarget(
   };
 }
 
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (!pid || pid <= 0) return;
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-pid, signal);
+    } else {
+      process.kill(pid, signal);
+    }
+  } catch {
+    // Process may already have exited.
+  }
+}
+
 export async function runCommand(
   bin: string,
   args: string[],
   options: SubprocessOptions = {},
 ): Promise<SubprocessResult> {
   const startedAt = Date.now();
+  if (options.signal?.aborted) {
+    return {
+      command: bin,
+      args,
+      exitCode: 130,
+      stdout: "",
+      stderr: "Command aborted before execution.",
+      durationMs: 0,
+      timedOut: false,
+    };
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const { executable, spawnArgs } = buildSpawnTarget(bin, args);
 
@@ -43,85 +68,143 @@ export async function runCommand(
 
   return await new Promise<SubprocessResult>((resolve) => {
     let timedOut = false;
+    let aborted = false;
+    let bufferOverflow = false;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
+    let forceKillTimer: NodeJS.Timeout | undefined;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
 
-    const child = execFile(
-      executable,
-      spawnArgs,
-      {
-        cwd: options.cwd,
-        env: mergedEnv,
-        shell: false,
-        maxBuffer: MAX_BUFFER_BYTES,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
+    const child = spawn(executable, spawnArgs, {
+      cwd: options.cwd,
+      env: mergedEnv,
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
 
-        const durationMs = Date.now() - startedAt;
-        const outStr = typeof stdout === "string" ? stdout : String(stdout ?? "");
-        const errStr = typeof stderr === "string" ? stderr : String(stderr ?? "");
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = undefined;
+      }
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    };
 
-        if (!error) {
-          resolve({
-            command: bin,
-            args,
-            exitCode: 0,
-            stdout: outStr,
-            stderr: errStr,
-            durationMs,
-            timedOut: false,
-          });
-          return;
-        }
+    const terminate = (): void => {
+      killProcessGroup(child.pid, "SIGTERM");
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          if (!settled) {
+            killProcessGroup(child.pid, "SIGKILL");
+          }
+        }, 1_000);
+        forceKillTimer.unref();
+      }
+    };
 
-        const errObj = error as NodeJS.ErrnoException & { status?: number };
-        let exitCode = 1;
-        if (typeof errObj.code === "number") {
-          exitCode = errObj.code;
-        } else if (typeof errObj.status === "number") {
-          exitCode = errObj.status;
-        } else if (errObj.code === "ENOENT") {
-          exitCode = 127;
-        }
+    const finish = (exitCode: number, fallbackMessage?: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
 
-        const stderrText =
-          errStr.trim().length > 0
-            ? errStr
-            : timedOut
-              ? `Command timed out after ${timeoutMs}ms`
-              : errObj.message || "Subprocess execution failed";
+      const outStr = Buffer.concat(stdoutChunks).toString("utf8");
+      const errStr = Buffer.concat(stderrChunks).toString("utf8");
+      const stderrText =
+        errStr.trim().length > 0
+          ? errStr
+          : timedOut
+            ? `Command timed out after ${timeoutMs}ms`
+            : aborted
+              ? "Command aborted by cancellation signal"
+              : bufferOverflow
+                ? `Command output exceeded ${MAX_BUFFER_BYTES} bytes`
+                : fallbackMessage || "Subprocess execution failed";
 
-        resolve({
-          command: bin,
-          args,
-          exitCode,
-          stdout: outStr,
-          stderr: stderrText,
-          durationMs,
-          timedOut,
-        });
-      },
-    );
+      resolve({
+        command: bin,
+        args,
+        exitCode,
+        stdout: outStr,
+        stderr: exitCode === 0 ? errStr : stderrText,
+        durationMs: Date.now() - startedAt,
+        timedOut,
+      });
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      aborted = true;
+      terminate();
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= MAX_BUFFER_BYTES) {
+        stdoutChunks.push(chunk);
+      } else if (!bufferOverflow) {
+        bufferOverflow = true;
+        terminate();
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= MAX_BUFFER_BYTES) {
+        stderrChunks.push(chunk);
+      } else if (!bufferOverflow) {
+        bufferOverflow = true;
+        terminate();
+      }
+    });
+
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      const code = error.code === "ENOENT" ? 127 : 1;
+      finish(code, error.message);
+    });
+
+    child.on("close", (code) => {
+      if (aborted) {
+        finish(130);
+      } else if (timedOut) {
+        finish(typeof code === "number" && code !== 0 ? code : 124);
+      } else if (bufferOverflow) {
+        finish(1);
+      } else {
+        finish(typeof code === "number" ? code : 1);
+      }
+    });
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         if (settled) return;
         timedOut = true;
-        child.kill("SIGTERM");
-        setTimeout(() => {
-          if (!settled) {
-            child.kill("SIGKILL");
-          }
-        }, 1_000).unref();
+        terminate();
       }, timeoutMs);
+      timer.unref();
     }
 
     if (options.stdin !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when child exits before reading stdin.
+      });
       child.stdin.write(options.stdin);
+      child.stdin.end();
+    } else if (child.stdin) {
       child.stdin.end();
     }
   });

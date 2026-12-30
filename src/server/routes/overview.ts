@@ -52,30 +52,26 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
     return c.json(diagnostics);
   });
 
+  const MAX_SSE_SUBSCRIBERS = 50;
+  const MAX_SSE_PENDING_WRITES = 100;
+
   router.get("/events/stream", (c) => {
+    if (deps.telemetry.getSubscriberCount() >= MAX_SSE_SUBSCRIBERS) {
+      return c.json({ error: "Too many active SSE subscribers.", code: "SSE_CAPACITY" }, 503);
+    }
+
     return streamSSE(c, async (stream) => {
       let closed = false;
+      let pendingWrites = 0;
       let writeQueue: Promise<void> = Promise.resolve();
       let unsubscribe: (() => void) | null = null;
       let keepAliveTimer: NodeJS.Timeout | null = null;
       let resolveAbort: (() => void) | null = null;
 
-      const enqueueWrite = (fn: () => Promise<void>): void => {
-        if (closed) return;
-        writeQueue = writeQueue
-          .then(async () => {
-            if (!closed) {
-              await fn();
-            }
-          })
-          .catch(() => {
-            // Ignore write errors once the client stream disconnects.
-          });
-      };
-
       const cleanup = (): void => {
         if (closed) return;
         closed = true;
+        c.req.raw.signal.removeEventListener("abort", cleanup);
         if (keepAliveTimer) {
           clearInterval(keepAliveTimer);
           keepAliveTimer = null;
@@ -87,53 +83,78 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
         resolveAbort?.();
       };
 
-      stream.onAbort(cleanup);
-      c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
-
-      unsubscribe = deps.telemetry.subscribe((ev) => {
-        enqueueWrite(() =>
-          stream.writeSSE({
-            event: ev.event,
-            data: JSON.stringify(ev.data),
-          }),
-        );
-      });
-
-      const initialState = {
-        entity: "system",
-        action: "updated",
-        timestamp: new Date().toISOString(),
+      const enqueueWrite = (fn: () => Promise<void>): void => {
+        if (closed) return;
+        if (pendingWrites >= MAX_SSE_PENDING_WRITES) {
+          cleanup();
+          return;
+        }
+        pendingWrites += 1;
+        writeQueue = writeQueue
+          .then(async () => {
+            if (!closed) {
+              await fn();
+            }
+          })
+          .catch(() => {
+            cleanup();
+          })
+          .finally(() => {
+            pendingWrites = Math.max(0, pendingWrites - 1);
+          });
       };
 
-      enqueueWrite(async () => {
-        await stream.writeSSE({
-          event: "ping",
-          data: JSON.stringify({ ok: true, timestamp: initialState.timestamp }),
-        });
-        await stream.writeSSE({
-          event: "state_changed",
-          data: JSON.stringify(initialState),
-        });
-      });
+      try {
+        stream.onAbort(cleanup);
+        c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
 
-      keepAliveTimer = setInterval(() => {
-        enqueueWrite(() =>
-          stream.writeSSE({
+        unsubscribe = deps.telemetry.subscribe((ev) => {
+          enqueueWrite(() =>
+            stream.writeSSE({
+              event: ev.event,
+              data: JSON.stringify(ev.data),
+            }),
+          );
+        });
+
+        const initialState = {
+          entity: "system",
+          action: "updated",
+          timestamp: new Date().toISOString(),
+        };
+
+        enqueueWrite(async () => {
+          await stream.writeSSE({
             event: "ping",
-            data: JSON.stringify({ ok: true, timestamp: new Date().toISOString() }),
-          }),
-        );
-      }, 25_000);
-      keepAliveTimer.unref();
-
-      await writeQueue;
-      if (!closed) {
-        await new Promise<void>((resolve) => {
-          resolveAbort = resolve;
-          if (closed || c.req.raw.signal.aborted) {
-            cleanup();
-          }
+            data: JSON.stringify({ ok: true, timestamp: initialState.timestamp }),
+          });
+          await stream.writeSSE({
+            event: "state_changed",
+            data: JSON.stringify(initialState),
+          });
         });
+
+        keepAliveTimer = setInterval(() => {
+          enqueueWrite(() =>
+            stream.writeSSE({
+              event: "ping",
+              data: JSON.stringify({ ok: true, timestamp: new Date().toISOString() }),
+            }),
+          );
+        }, 25_000);
+        keepAliveTimer.unref();
+
+        await writeQueue;
+        if (!closed) {
+          await new Promise<void>((resolve) => {
+            resolveAbort = resolve;
+            if (closed || c.req.raw.signal.aborted) {
+              cleanup();
+            }
+          });
+        }
+      } finally {
+        cleanup();
       }
     });
   });

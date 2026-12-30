@@ -13,6 +13,7 @@ export interface SubprocessOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   stdin?: string;
+  signal?: AbortSignal;
 }
 
 export interface SubprocessResult {
@@ -77,11 +78,17 @@ export interface GitAdapter {
   ): Promise<GitConflictResult>;
   getLogSummary(repoPath: string, limit?: number): Promise<string[]>;
   runWorkspaceChecks(repoPath: string, commandTokens?: string[]): Promise<GitCheckResult>;
+  fetchPrHead?(
+    repoPath: string,
+    prNumber: number,
+    localBranch: string,
+  ): Promise<{ ok: boolean; branch: string; stderr: string }>;
 }
 
 export interface GhIssueComment {
   id: string;
   author: string;
+  authorAssociation?: string;
   body: string;
   createdAt: string;
 }
@@ -159,6 +166,7 @@ export interface GhAdapter {
     head: string,
     base: string,
   ): Promise<{ number: number; url: string }>;
+  getAuthenticatedUser?(): Promise<string | null>;
 }
 
 export interface AgentCliRunRequest {
@@ -169,6 +177,7 @@ export interface AgentCliRunRequest {
   cwd?: string;
   timeoutMs?: number;
   env?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface AgentCliRunResult {

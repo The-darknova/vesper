@@ -9,6 +9,10 @@ const ALERT_EVENT_TYPES = new Set([
   "checker_failed",
 ]);
 
+function escapePangoMarkup(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 /**
  * Optional local desktop alert listener using `notify-send` when
  * VESPER_DESKTOP_NOTIFICATIONS=true.
@@ -42,9 +46,9 @@ export class DesktopNotifier {
     if (ev.event !== "activity") return;
     if (!ALERT_EVENT_TYPES.has(ev.data.eventType)) return;
     const title = `Vesper: ${ev.data.eventType.replaceAll("_", " ")}`;
-    const body = ev.data.message.slice(0, 200);
+    const body = escapePangoMarkup(ev.data.message.slice(0, 200));
     try {
-      await this.runner.runCommand("notify-send", ["-a", "Vesper", title, body], {
+      await this.runner.runCommand("notify-send", ["-a", "Vesper", "--", title, body], {
         timeoutMs: 2_000,
       });
     } catch {

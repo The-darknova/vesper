@@ -1,6 +1,7 @@
 import type {
   AuditorValidationResult,
   KanbanTask,
+  RepoCategory,
   WorkerExecutionResult,
 } from "../../shared/types.js";
 
@@ -18,6 +19,15 @@ function appendUniqueReason(reasons: string[], candidate: string): void {
   }
 }
 
+function parseNumericRef(sourceRef: string): number | null {
+  const cleaned = sourceRef.replace(/^#/, "").trim();
+  if (!/^\d+$/.test(cleaned)) {
+    return null;
+  }
+  const parsed = Number.parseInt(cleaned, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 /**
  * Pure risk-tiered gating decision applied after Worker and Auditor execution
  * per docs/adr/0001-initial-architecture.md.
@@ -26,6 +36,7 @@ export function evaluateRiskGate(
   task: KanbanTask,
   workerResult: WorkerExecutionResult,
   auditorResult: AuditorValidationResult,
+  repoCategory?: RepoCategory,
 ): RiskGateDecision {
   const blockingReasons = [...task.blockingReasons];
 
@@ -51,6 +62,18 @@ export function evaluateRiskGate(
     }
   }
 
+  const expectedRefNum = parseNumericRef(task.sourceRef);
+  if (
+    expectedRefNum !== null &&
+    workerResult.draftPayload?.prNumber !== undefined &&
+    workerResult.draftPayload.prNumber !== expectedRefNum
+  ) {
+    appendUniqueReason(
+      blockingReasons,
+      `TARGET_MISMATCH: Draft PR target #${workerResult.draftPayload.prNumber} does not match task source ref #${expectedRefNum}.`,
+    );
+  }
+
   if (!auditorResult.passed || blockingReasons.length > 0) {
     return {
       nextStatus: "waiting_for_approval",
@@ -67,10 +90,23 @@ export function evaluateRiskGate(
     };
   }
 
-  if (task.riskTier === "safe_validated_merge") {
+  const effectiveCategory = repoCategory ?? task.category;
+  if (
+    task.riskTier === "safe_validated_merge" &&
+    task.actionType === "validated_merge" &&
+    effectiveCategory === "maintainer"
+  ) {
     return {
       nextStatus: "done",
       shouldExecuteMerge: true,
+      blockingReasons,
+    };
+  }
+
+  if (task.riskTier === "safe_validated_merge") {
+    return {
+      nextStatus: "waiting_for_approval",
+      shouldExecuteMerge: false,
       blockingReasons,
     };
   }

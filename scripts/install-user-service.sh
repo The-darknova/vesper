@@ -44,12 +44,16 @@ else
   echo "Preserving existing ${USER_ENV_FILE}."
 fi
 
-sed \
-  -e "s|__NODE_BIN__|${NODE_BIN}|g" \
-  -e "s|__PROJECT_DIR__|${PROJECT_DIR}|g" \
-  -e "s|__USER_ENV_FILE__|${USER_ENV_FILE}|g" \
-  -e "s|__PATH__|${PATH}|g" \
-  "${TEMPLATE_FILE}" > "${SERVICE_FILE}"
+"${NODE_BIN}" -e '
+const fs = require("node:fs");
+const [templateFile, serviceFile, nodeBin, projectDir, userEnvFile, pathEnv] = process.argv.slice(1);
+const content = fs.readFileSync(templateFile, "utf8")
+  .replaceAll("__NODE_BIN__", nodeBin)
+  .replaceAll("__PROJECT_DIR__", projectDir)
+  .replaceAll("__USER_ENV_FILE__", userEnvFile)
+  .replaceAll("__PATH__", pathEnv.replaceAll("\\", "\\\\").replaceAll("\"", "\\\""));
+fs.writeFileSync(serviceFile, content, "utf8");
+' "${TEMPLATE_FILE}" "${SERVICE_FILE}" "${NODE_BIN}" "${PROJECT_DIR}" "${USER_ENV_FILE}" "${PATH}"
 
 echo "Installed ${SERVICE_FILE}."
 

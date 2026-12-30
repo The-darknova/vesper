@@ -10,11 +10,22 @@ export class ExecutionJobRegistry {
     return controller;
   }
 
+  getSignal(key: string): AbortSignal | undefined {
+    return this.controllers.get(key)?.signal;
+  }
+
   cancel(key: string): boolean {
     const controller = this.controllers.get(key);
     if (!controller) return false;
     controller.abort();
     return true;
+  }
+
+  cancelAll(): void {
+    for (const controller of this.controllers.values()) {
+      controller.abort();
+    }
+    this.controllers.clear();
   }
 
   isCancelled(key: string): boolean {
@@ -25,7 +36,9 @@ export class ExecutionJobRegistry {
     return this.controllers.has(key);
   }
 
-  clear(key: string): void {
-    this.controllers.delete(key);
+  clear(key: string, controller?: AbortController): void {
+    if (!controller || this.controllers.get(key) === controller) {
+      this.controllers.delete(key);
+    }
   }
 }

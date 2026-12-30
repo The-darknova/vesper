@@ -23,69 +23,142 @@ export function openDatabase(dbPath?: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(resolvedDbPath);
+  db.exec("PRAGMA busy_timeout = 5000;");
   if (resolvedDbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA busy_timeout = 5000;");
   return db;
 }
 
 export function initializeSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_SQL);
+
   const taskCols = db.prepare("PRAGMA table_info(kanban_tasks)").all() as Array<{ name: string }>;
   if (!taskCols.some((col) => col.name === "published_url")) {
     db.exec("ALTER TABLE kanban_tasks ADD COLUMN published_url TEXT;");
   }
+
+  const repoCols = db.prepare("PRAGMA table_info(repositories)").all() as Array<{ name: string }>;
+  if (!repoCols.some((col) => col.name === "guidelines_inspected")) {
+    db.exec("ALTER TABLE repositories ADD COLUMN guidelines_inspected INTEGER NOT NULL DEFAULT 0;");
+  }
+  if (!repoCols.some((col) => col.name === "managed_checkout")) {
+    db.exec("ALTER TABLE repositories ADD COLUMN managed_checkout INTEGER NOT NULL DEFAULT 0;");
+  }
+
+  // Add performance and integrity indexes idempotently.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_activity_events_task_id ON activity_events(task_id);
+    CREATE INDEX IF NOT EXISTS idx_kanban_tasks_checker_run_id ON kanban_tasks(checker_run_id);
+    CREATE INDEX IF NOT EXISTS idx_checker_runs_started_at ON checker_runs(started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_routines_due ON scheduled_routines(enabled, next_run_at);
+  `);
+
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_repositories_url ON repositories(url);");
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_repositories_slug ON repositories(LOWER(owner), LOWER(name));",
+    );
+  } catch {
+    // Existing duplicate legacy rows may prevent unique index creation; enforce at app layer too.
+  }
+
+  db.exec("PRAGMA user_version = 2;");
 }
 
 export interface MaintenanceOptions {
   retentionDays?: number;
   maxActivityEvents?: number;
   maxCheckerRuns?: number;
+  maxTerminalTasks?: number;
 }
 
 export interface MaintenanceReport {
   prunedEvents: number;
   prunedRuns: number;
+  prunedTasks: number;
+}
+
+function clampPositiveInt(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return fallback;
+  }
+  return Math.floor(value);
 }
 
 /**
- * Prunes aged telemetry and checker history and runs a passive WAL checkpoint.
+ * Prunes aged telemetry, checker history, and terminal tasks transactionally,
+ * then runs a passive WAL checkpoint.
  */
 export function runDatabaseMaintenance(
   db: DatabaseSync,
   options: MaintenanceOptions = {},
 ): MaintenanceReport {
-  const retentionDays = options.retentionDays ?? 30;
-  const maxActivityEvents = options.maxActivityEvents ?? 10_000;
-  const maxCheckerRuns = options.maxCheckerRuns ?? 500;
+  const retentionDays = clampPositiveInt(options.retentionDays, 30);
+  const maxActivityEvents = clampPositiveInt(options.maxActivityEvents, 10_000);
+  const maxCheckerRuns = clampPositiveInt(options.maxCheckerRuns, 500);
+  const maxTerminalTasks = clampPositiveInt(options.maxTerminalTasks, 2_000);
   const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
 
-  const prunedOldEvents = db
-    .prepare("DELETE FROM activity_events WHERE created_at < ?")
-    .run(cutoffIso);
-  const prunedExcessEvents = db
-    .prepare(
-      `DELETE FROM activity_events
-       WHERE id NOT IN (
-         SELECT id FROM activity_events ORDER BY created_at DESC LIMIT ?
-       )`,
-    )
-    .run(maxActivityEvents);
+  let prunedEvents = 0;
+  let prunedRuns = 0;
+  let prunedTasks = 0;
 
-  const prunedOldRuns = db
-    .prepare("DELETE FROM checker_runs WHERE status IN ('completed', 'failed') AND started_at < ?")
-    .run(cutoffIso);
-  const prunedExcessRuns = db
-    .prepare(
-      `DELETE FROM checker_runs
-       WHERE status IN ('completed', 'failed')
-         AND id NOT IN (
-           SELECT id FROM checker_runs ORDER BY started_at DESC LIMIT ?
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    const prunedOldEvents = db
+      .prepare("DELETE FROM activity_events WHERE created_at < ?")
+      .run(cutoffIso);
+    const prunedExcessEvents = db
+      .prepare(
+        `DELETE FROM activity_events
+         WHERE id NOT IN (
+           SELECT id FROM activity_events ORDER BY created_at DESC LIMIT ?
          )`,
-    )
-    .run(maxCheckerRuns);
+      )
+      .run(maxActivityEvents);
+
+    const prunedOldRuns = db
+      .prepare(
+        "DELETE FROM checker_runs WHERE status IN ('completed', 'failed') AND started_at < ?",
+      )
+      .run(cutoffIso);
+    const prunedExcessRuns = db
+      .prepare(
+        `DELETE FROM checker_runs
+         WHERE status IN ('completed', 'failed')
+           AND id NOT IN (
+             SELECT id FROM checker_runs ORDER BY started_at DESC LIMIT ?
+           )`,
+      )
+      .run(maxCheckerRuns);
+
+    const prunedExcessTasks = db
+      .prepare(
+        `DELETE FROM kanban_tasks
+         WHERE status IN ('done', 'rejected')
+           AND id NOT IN (
+             SELECT id FROM kanban_tasks
+             WHERE status IN ('done', 'rejected')
+             ORDER BY updated_at DESC
+             LIMIT ?
+           )`,
+      )
+      .run(maxTerminalTasks);
+
+    db.exec("COMMIT;");
+    prunedEvents = Number(prunedOldEvents.changes) + Number(prunedExcessEvents.changes);
+    prunedRuns = Number(prunedOldRuns.changes) + Number(prunedExcessRuns.changes);
+    prunedTasks = Number(prunedExcessTasks.changes);
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback error if transaction was already aborted by SQLite.
+    }
+    throw error;
+  }
 
   try {
     db.exec("PRAGMA wal_checkpoint(PASSIVE);");
@@ -94,8 +167,9 @@ export function runDatabaseMaintenance(
   }
 
   return {
-    prunedEvents: Number(prunedOldEvents.changes) + Number(prunedExcessEvents.changes),
-    prunedRuns: Number(prunedOldRuns.changes) + Number(prunedExcessRuns.changes),
+    prunedEvents,
+    prunedRuns,
+    prunedTasks,
   };
 }
 
@@ -117,17 +191,20 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
     }>;
 
     const interruptedRuns = db
-      .prepare("SELECT id, status FROM checker_runs WHERE status IN ('running', 'queued')")
-      .all() as Array<{ id: string; status: string }>;
+      .prepare(
+        "SELECT id, status, queue_snapshot_json FROM checker_runs WHERE status IN ('running', 'queued')",
+      )
+      .all() as Array<{ id: string; status: string; queue_snapshot_json: string }>;
 
     const interruptedTasks = db
       .prepare(
-        "SELECT id, repo_id, status, blocking_reasons_json FROM kanban_tasks WHERE status IN ('approved_dispatched', 'auditing', 'replanning')",
+        "SELECT id, repo_id, status, worker_result_json, blocking_reasons_json FROM kanban_tasks WHERE status IN ('approved_dispatched', 'auditing', 'replanning')",
       )
       .all() as Array<{
       id: string;
       repo_id: string;
       status: string;
+      worker_result_json: string | null;
       blocking_reasons_json: string;
     }>;
 
@@ -144,21 +221,49 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
     }
 
     if (interruptedRuns.length > 0) {
-      db.prepare(
+      const updateRunStmt = db.prepare(
         `UPDATE checker_runs
          SET status = 'failed',
              summary = CASE
                WHEN summary = '' THEN 'Interrupted by server restart before completion.'
                ELSE summary || ' (Interrupted by server restart)'
              END,
+             queue_snapshot_json = ?,
              finished_at = ?
-         WHERE status IN ('running', 'queued')`,
-      ).run(now);
+         WHERE id = ?`,
+      );
+      for (const run of interruptedRuns) {
+        let nextQueueJson = run.queue_snapshot_json;
+        try {
+          const parsedQueue = JSON.parse(run.queue_snapshot_json);
+          if (Array.isArray(parsedQueue)) {
+            const updatedQueue = parsedQueue.map((item) => {
+              if (
+                item &&
+                typeof item === "object" &&
+                ((item as { status?: string }).status === "running" ||
+                  (item as { status?: string }).status === "queued")
+              ) {
+                return {
+                  ...(item as Record<string, unknown>),
+                  status: "failed",
+                  summary: "Interrupted by server restart.",
+                };
+              }
+              return item;
+            });
+            nextQueueJson = JSON.stringify(updatedQueue);
+          }
+        } catch {
+          // Leave malformed JSON unchanged.
+        }
+        updateRunStmt.run(nextQueueJson, now, run.id);
+      }
     }
 
     const updateTaskStmt = db.prepare(
       `UPDATE kanban_tasks
-       SET status = 'waiting_for_approval',
+       SET status = ?,
            blocking_reasons_json = ?,
            updated_at = ?
        WHERE id = ?`,
@@ -219,7 +324,13 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
         existingReasons.push(SERVER_RESTART_BLOCKING_REASON);
       }
 
-      updateTaskStmt.run(JSON.stringify(existingReasons), now, task.id);
+      // Unexecuted tasks return to queued_for_approval so they cannot bypass worker/auditor gates.
+      const hasWorkerResult = Boolean(task.worker_result_json);
+      const nextStatus =
+        task.status === "replanning" || !hasWorkerResult
+          ? "queued_for_approval"
+          : "waiting_for_approval";
+      updateTaskStmt.run(nextStatus, JSON.stringify(existingReasons), now, task.id);
 
       insertEventStmt.run(
         randomUUID(),
@@ -228,9 +339,9 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
         task.id,
         "boot_recovery_task",
         "warning",
-        `Moved interrupted task ${task.id} (was ${task.status}) to waiting_for_approval after server restart.`,
+        `Moved interrupted task ${task.id} (was ${task.status}) to ${nextStatus} after server restart.`,
         0,
-        JSON.stringify({ taskId: task.id, previousStatus: task.status }),
+        JSON.stringify({ taskId: task.id, previousStatus: task.status, nextStatus }),
         now,
       );
     }
@@ -242,7 +353,11 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
       recoveredTasks: interruptedTasks.length,
     };
   } catch (error) {
-    db.exec("ROLLBACK;");
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback error if transaction was already aborted by SQLite.
+    }
     throw error;
   }
 }

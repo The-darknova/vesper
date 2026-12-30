@@ -9,6 +9,7 @@ import type {
   TaskComment,
 } from "../../shared/types.js";
 import type { DbRepositories } from "../db/repositories.js";
+import { computeRiskTierForAction } from "../policy/category-rules.js";
 import type { TelemetryService } from "./telemetry.js";
 
 const VALID_ACTION_TYPES = new Set<TaskActionType>([
@@ -23,12 +24,6 @@ const VALID_ACTION_TYPES = new Set<TaskActionType>([
   "iterate_pr",
   "file_issue",
   "reject_pr",
-]);
-
-const VALID_RISK_TIERS = new Set<RiskTier>([
-  "safe_internal",
-  "safe_validated_merge",
-  "external_public_action",
 ]);
 
 function roleForActionType(actionType: TaskActionType): BotRole {
@@ -228,7 +223,6 @@ export class OrchestratorEngine {
       let nextTitle = existing.title;
       let nextProposedAction = `${existing.proposedAction} (Revised per user feedback: ${trimmedComment})`;
       let nextActionType: TaskActionType = existing.actionType;
-      let nextRiskTier: RiskTier = existing.riskTier;
       let orchestratorReply = "";
 
       if (cliParsed) {
@@ -246,12 +240,6 @@ export class OrchestratorEngine {
         ) {
           nextActionType = cliParsed.actionType as TaskActionType;
         }
-        if (
-          typeof cliParsed.riskTier === "string" &&
-          VALID_RISK_TIERS.has(cliParsed.riskTier as RiskTier)
-        ) {
-          nextRiskTier = cliParsed.riskTier as RiskTier;
-        }
         if (typeof cliParsed.orchestratorReply === "string" && cliParsed.orchestratorReply.trim()) {
           orchestratorReply = cliParsed.orchestratorReply.trim();
         } else if (typeof cliParsed.reply === "string" && cliParsed.reply.trim()) {
@@ -261,6 +249,14 @@ export class OrchestratorEngine {
         nextProposedAction = cliStdout;
         orchestratorReply = `Updated plan from agent response: ${cliStdout}`;
       }
+
+      // Derive riskTier deterministically from policy (never trust LLM-supplied riskTier).
+      const effectiveCategory = repo?.category ?? existing.category;
+      const nextRiskTier: RiskTier = computeRiskTierForAction(effectiveCategory, nextActionType);
+      const nextAttributionVerified =
+        nextActionType === "open_pr" && existing.actionType !== "open_pr"
+          ? false
+          : existing.attributionVerified;
 
       const nextRevision = existing.revision + 1;
       if (!orchestratorReply) {
@@ -284,6 +280,7 @@ export class OrchestratorEngine {
         riskTier: nextRiskTier,
         status: "queued_for_approval",
         assignedBotId: reassignedBot?.id ?? existing.assignedBotId,
+        attributionVerified: nextAttributionVerified,
         guidelinesChecked,
         workerResult: null,
         auditorResult: null,
@@ -326,8 +323,15 @@ export class OrchestratorEngine {
       throw error;
     } finally {
       if (orchestratorBot) {
-        this.repos.bots.setIdle(orchestratorBot.id);
-        this.telemetry.emitStateChanged("bot", "updated", orchestratorBot.id);
+        try {
+          const current = this.repos.bots.getById(orchestratorBot.id);
+          if (current && current.currentTaskId === taskId) {
+            this.repos.bots.setIdle(orchestratorBot.id);
+            this.telemetry.emitStateChanged("bot", "updated", orchestratorBot.id);
+          }
+        } catch {
+          // Ignore DB errors during shutdown.
+        }
       }
     }
   }

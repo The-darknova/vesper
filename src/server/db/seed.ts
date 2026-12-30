@@ -58,15 +58,9 @@ export const DEFAULT_BOT_ROSTER: readonly DefaultBotSeed[] = [
  * Seeds the 7 default named agent bots idempotently when agent_bots is empty.
  */
 export function seedDefaultBots(db: DatabaseSync): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM agent_bots").get() as { count: number };
-
-  if (row.count > 0) {
-    return 0;
-  }
-
   const now = new Date().toISOString();
   const insertStmt = db.prepare(
-    `INSERT INTO agent_bots (
+    `INSERT OR IGNORE INTO agent_bots (
       id, name, role, cli_provider, model, custom_command, status,
       current_task_id, current_activity, last_heartbeat, idle_since,
       created_at, updated_at
@@ -75,13 +69,34 @@ export function seedDefaultBots(db: DatabaseSync): number {
 
   db.exec("BEGIN IMMEDIATE;");
   try {
+    const row = db.prepare("SELECT COUNT(*) AS count FROM agent_bots").get() as { count: number };
+    if (row.count > 0) {
+      db.exec("COMMIT;");
+      return 0;
+    }
+
+    let inserted = 0;
     for (const bot of DEFAULT_BOT_ROSTER) {
-      insertStmt.run(randomUUID(), bot.name, bot.role, bot.cliProvider, bot.model, now, now, now);
+      const res = insertStmt.run(
+        randomUUID(),
+        bot.name,
+        bot.role,
+        bot.cliProvider,
+        bot.model,
+        now,
+        now,
+        now,
+      );
+      inserted += Number(res.changes);
     }
     db.exec("COMMIT;");
-    return DEFAULT_BOT_ROSTER.length;
+    return inserted;
   } catch (error) {
-    db.exec("ROLLBACK;");
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback error if transaction was already aborted by SQLite.
+    }
     throw error;
   }
 }

@@ -9,6 +9,7 @@ import type {
   GhReviewEvent,
   SubprocessRunner,
 } from "../../shared/contracts.js";
+import { toSafeHttpUrl } from "../../shared/validation.js";
 import { NodeSubprocessRunner } from "./process.js";
 
 export interface NodeGhAdapterOptions {
@@ -82,6 +83,9 @@ function normalizeComments(val: unknown): GhIssueComment[] {
     return {
       id: typeof rec.id === "string" ? rec.id : String(rec.id ?? `comment-${idx + 1}`),
       author: extractAuthor(rec.author),
+      ...(typeof rec.authorAssociation === "string"
+        ? { authorAssociation: rec.authorAssociation.toUpperCase() }
+        : {}),
       body: typeof rec.body === "string" ? rec.body : "",
       createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date(0).toISOString(),
     };
@@ -274,13 +278,15 @@ export class NodeGhAdapter implements GhAdapter {
   async commentIssue(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
     const args = ["issue", "comment", String(number), "--repo", repoSlug, "--body", body];
     const stdout = (await this.execGh(args)).trim();
+    const fallbackUrl = `https://github.com/${repoSlug}/issues/${number}`;
     if (stdout.startsWith("{")) {
       const parsed = this.parseJson<{ url?: string }>(stdout, args);
-      if (parsed.url) return { url: parsed.url };
+      const safe = toSafeHttpUrl(parsed.url);
+      if (safe) return { url: safe };
     }
     const urlMatch = /https?:\/\/\S+/.exec(stdout);
     return {
-      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/issues/${number}`,
+      url: toSafeHttpUrl(urlMatch?.[0]) ?? fallbackUrl,
     };
   }
 
@@ -357,13 +363,15 @@ export class NodeGhAdapter implements GhAdapter {
   async commentPr(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
     const args = ["pr", "comment", String(number), "--repo", repoSlug, "--body", body];
     const stdout = (await this.execGh(args)).trim();
+    const fallbackUrl = `https://github.com/${repoSlug}/pull/${number}`;
     if (stdout.startsWith("{")) {
       const parsed = this.parseJson<{ url?: string }>(stdout, args);
-      if (parsed.url) return { url: parsed.url };
+      const safe = toSafeHttpUrl(parsed.url);
+      if (safe) return { url: safe };
     }
     const urlMatch = /https?:\/\/\S+/.exec(stdout);
     return {
-      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/pull/${number}`,
+      url: toSafeHttpUrl(urlMatch?.[0]) ?? fallbackUrl,
     };
   }
 
@@ -427,9 +435,10 @@ export class NodeGhAdapter implements GhAdapter {
     const stdout = (await this.execGh(args)).trim();
     if (stdout.startsWith("{")) {
       const parsed = this.parseJson<{ number?: number; url?: string }>(stdout, args);
+      const num = Number(parsed.number ?? 0);
       return {
-        number: Number(parsed.number ?? 0),
-        url: parsed.url ?? `https://github.com/${repoSlug}/issues/${parsed.number ?? 0}`,
+        number: num,
+        url: toSafeHttpUrl(parsed.url) ?? `https://github.com/${repoSlug}/issues/${num}`,
       };
     }
     const numMatch = /\/issues\/(\d+)/.exec(stdout);
@@ -437,7 +446,7 @@ export class NodeGhAdapter implements GhAdapter {
     const urlMatch = /https?:\/\/\S+/.exec(stdout);
     return {
       number,
-      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/issues/${number}`,
+      url: toSafeHttpUrl(urlMatch?.[0]) ?? `https://github.com/${repoSlug}/issues/${number}`,
     };
   }
 
@@ -465,9 +474,10 @@ export class NodeGhAdapter implements GhAdapter {
     const stdout = (await this.execGh(args)).trim();
     if (stdout.startsWith("{")) {
       const parsed = this.parseJson<{ number?: number; url?: string }>(stdout, args);
+      const num = Number(parsed.number ?? 0);
       return {
-        number: Number(parsed.number ?? 0),
-        url: parsed.url ?? `https://github.com/${repoSlug}/pull/${parsed.number ?? 0}`,
+        number: num,
+        url: toSafeHttpUrl(parsed.url) ?? `https://github.com/${repoSlug}/pull/${num}`,
       };
     }
     const numMatch = /\/pull\/(\d+)/.exec(stdout);
@@ -475,7 +485,7 @@ export class NodeGhAdapter implements GhAdapter {
     const urlMatch = /https?:\/\/\S+/.exec(stdout);
     return {
       number,
-      url: urlMatch?.[0] ?? `https://github.com/${repoSlug}/pull/${number}`,
+      url: toSafeHttpUrl(urlMatch?.[0]) ?? `https://github.com/${repoSlug}/pull/${number}`,
     };
   }
 
@@ -498,11 +508,25 @@ export class NodeGhAdapter implements GhAdapter {
     try {
       await this.execGh(["repo", "fork", repoSlug, "--clone=false"]);
     } catch {
-      // Fork may already exist; proceed with computed fork coordinates.
+      // Fork may already exist; resolve actual coordinates below.
     }
-    const forkSlug = `${forkOwner}/${repoName}`;
+    let forkSlug = `${forkOwner}/${repoName}`;
+    try {
+      const viewOut = (
+        await this.execGh(["repo", "view", forkSlug, "--json", "nameWithOwner"])
+      ).trim();
+      if (viewOut.startsWith("{")) {
+        const parsed = this.parseJson<{ nameWithOwner?: string }>(viewOut, ["repo", "view"]);
+        if (parsed.nameWithOwner?.includes("/")) {
+          forkSlug = parsed.nameWithOwner;
+        }
+      }
+    } catch {
+      // Use default computed forkSlug when view fails.
+    }
+    const resolvedOwner = forkSlug.split("/")[0] || forkOwner;
     return {
-      forkOwner,
+      forkOwner: resolvedOwner,
       forkSlug,
       cloneUrl: `https://github.com/${forkSlug}.git`,
     };

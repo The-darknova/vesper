@@ -27,6 +27,7 @@ import type {
   Repository,
   TaskStatus,
 } from "../../shared/types.js";
+import { toSafeHttpUrl } from "../../shared/validation.js";
 import {
   BotAvatar,
   CategoryBadge,
@@ -134,7 +135,9 @@ export function KanbanPage({
   const [recentlyMovedIds, setRecentlyMovedIds] = useState<Set<string>>(() => new Set());
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<
     "replan" | "approve" | "approve-final" | "reject" | "cancel" | "save-draft" | null
   >(null);
@@ -151,6 +154,8 @@ export function KanbanPage({
   const pressedOutsideRef = useRef(false);
   const prevStatusesRef = useRef<Map<string, TaskStatus>>(new Map());
   const moveClearTimerRef = useRef<number | null>(null);
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
 
   const runningBots = bots.filter((bot) => bot.status === "running");
   const activeTasks = tasks.filter((task) => isTaskActiveStatus(task.status));
@@ -199,23 +204,44 @@ export function KanbanPage({
   }, []);
 
   const loadBoard = useCallback(async () => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    setRefreshing(true);
+
     try {
       setError(null);
       const [tasksData, reposData] = await Promise.all([
-        apiClient.listTasks({
-          repoId: filterRepoId || undefined,
-          category: filterCategory || undefined,
-        }),
-        apiClient.listRepos(),
+        apiClient.listTasks(
+          {
+            repoId: filterRepoId || undefined,
+            category: filterCategory || undefined,
+          },
+          controller.signal,
+        ),
+        apiClient.listRepos(controller.signal),
       ]);
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       setTasks(tasksData);
       setRepos(reposData);
     } catch (err) {
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load Kanban tasks.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [filterRepoId, filterCategory]);
+
+  useEffect(() => {
+    return () => {
+      loadControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (refreshSignal >= 0) {
@@ -238,13 +264,29 @@ export function KanbanPage({
     }
   }, [selectedTask]);
 
+  const resetModalDraftState = useCallback(() => {
+    setEditingDraft(false);
+    setDraftTitle("");
+    setDraftBody("");
+    setDraftCommitMessage("");
+    setReplanComment("");
+    setRejectReason("");
+    setModalError(null);
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset drawer state whenever selected task changes
+  useEffect(() => {
+    resetModalDraftState();
+  }, [selectedTaskId, resetModalDraftState]);
+
   const closeModal = useCallback(() => {
     const dialog = dialogRef.current;
     if (dialog?.open) {
       dialog.close();
     }
+    resetModalDraftState();
     setSelectedTaskId(null);
-  }, []);
+  }, [resetModalDraftState]);
 
   const isPointerOutsideDialog = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
     const dialog = dialogRef.current;
@@ -272,7 +314,7 @@ export function KanbanPage({
     event.preventDefault();
     if (!selectedTask || !replanComment.trim()) return;
     setBusyAction("replan");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.replanTask(selectedTask.id, {
         comment: replanComment.trim(),
@@ -282,7 +324,7 @@ export function KanbanPage({
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to replan task.");
+      setModalError(err instanceof Error ? err.message : "Failed to replan task.");
     } finally {
       setBusyAction(null);
     }
@@ -290,14 +332,14 @@ export function KanbanPage({
 
   const handleApproveDispatch = async (taskId: string) => {
     setBusyAction("approve");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.approveTask(taskId, { async: true });
       updateSelectedTaskInList(updated);
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to approve and dispatch task.");
+      setModalError(err instanceof Error ? err.message : "Failed to approve and dispatch task.");
     } finally {
       setBusyAction(null);
     }
@@ -305,14 +347,14 @@ export function KanbanPage({
 
   const handleCancelExecution = async (taskId: string) => {
     setBusyAction("cancel");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.cancelTask(taskId);
       updateSelectedTaskInList(updated);
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel task execution.");
+      setModalError(err instanceof Error ? err.message : "Failed to cancel task execution.");
     } finally {
       setBusyAction(null);
     }
@@ -324,11 +366,12 @@ export function KanbanPage({
     setDraftBody(dp?.body ?? "");
     setDraftCommitMessage(dp?.commitMessage ?? "");
     setEditingDraft(true);
+    setModalError(null);
   };
 
   const handleSaveDraft = async (taskId: string) => {
     setBusyAction("save-draft");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.updateTaskDraft(taskId, {
         ...(draftTitle.trim() ? { title: draftTitle.trim() } : {}),
@@ -340,7 +383,7 @@ export function KanbanPage({
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save draft payload.");
+      setModalError(err instanceof Error ? err.message : "Failed to save draft payload.");
     } finally {
       setBusyAction(null);
     }
@@ -348,14 +391,14 @@ export function KanbanPage({
 
   const handleApproveFinal = async (taskId: string) => {
     setBusyAction("approve-final");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.approveFinalTask(taskId);
       updateSelectedTaskInList(updated);
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to approve final execution.");
+      setModalError(err instanceof Error ? err.message : "Failed to approve final execution.");
     } finally {
       setBusyAction(null);
     }
@@ -363,7 +406,7 @@ export function KanbanPage({
 
   const handleReject = async (taskId: string) => {
     setBusyAction("reject");
-    setError(null);
+    setModalError(null);
     try {
       const updated = await apiClient.rejectTask(taskId, {
         reason: rejectReason.trim() || undefined,
@@ -373,7 +416,7 @@ export function KanbanPage({
       await loadBoard();
       onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reject task.");
+      setModalError(err instanceof Error ? err.message : "Failed to reject task.");
     } finally {
       setBusyAction(null);
     }
@@ -399,7 +442,7 @@ export function KanbanPage({
           onClick={() => void loadBoard()}
           className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#14161C] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-[#1C1F28] transition-colors"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
           Refresh Board
         </button>
       </div>
@@ -926,18 +969,21 @@ export function KanbanPage({
                   <span className="rounded-full border border-white/10 bg-[#171920] px-2.5 py-0.5 text-[11px] font-mono text-zinc-300">
                     Rev #{selectedTask.revision}
                   </span>
-                  {selectedTask.publishedUrl && (
-                    <a
-                      href={selectedTask.publishedUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      data-testid="task-published-link"
-                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-400/20"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      View on GitHub
-                    </a>
-                  )}
+                  {(() => {
+                    const safeUrl = toSafeHttpUrl(selectedTask.publishedUrl);
+                    return safeUrl ? (
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="task-published-link"
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-400/20"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        View on GitHub
+                      </a>
+                    ) : null;
+                  })()}
                 </div>
                 <h1 id="task-modal-title" className="text-lg font-bold text-white leading-snug">
                   {selectedTask.title}
@@ -964,6 +1010,17 @@ export function KanbanPage({
 
             {/* Scrollable Body */}
             <div className="flex-1 overflow-y-auto obsidian-scroll p-6 space-y-5">
+              {modalError && (
+                <div
+                  role="alert"
+                  data-testid="task-modal-error"
+                  className="rounded-2xl border border-rose-400/40 bg-rose-950/45 px-4 py-3 text-xs text-rose-100 flex items-center gap-2.5"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
               {/* Blocking Reasons Callout */}
               {selectedTask.blockingReasons.length > 0 && (
                 <div

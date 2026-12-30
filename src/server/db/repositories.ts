@@ -44,6 +44,8 @@ interface RepositoryRow {
   local_path: string | null;
   category: RepoCategory;
   guidelines_summary: string;
+  guidelines_inspected?: number;
+  managed_checkout?: number;
   attribution_rule: AttributionRule;
   default_branch: string;
   enabled: number;
@@ -141,6 +143,8 @@ function mapRepository(row: RepositoryRow): Repository {
     localPath: row.local_path,
     category: row.category,
     guidelinesSummary: row.guidelines_summary,
+    guidelinesInspected: row.guidelines_inspected === 1,
+    managedCheckout: row.managed_checkout === 1,
     attributionRule: row.attribution_rule,
     defaultBranch: row.default_branch,
     enabled: row.enabled === 1,
@@ -248,6 +252,8 @@ export interface CreateRepositoryInput {
   localPath?: string | null;
   category: RepoCategory;
   guidelinesSummary?: string;
+  guidelinesInspected?: boolean;
+  managedCheckout?: boolean;
   attributionRule?: AttributionRule;
   defaultBranch?: string;
   enabled?: boolean;
@@ -257,6 +263,8 @@ export interface UpdateRepositoryInput {
   localPath?: string | null;
   category?: RepoCategory;
   guidelinesSummary?: string;
+  guidelinesInspected?: boolean;
+  managedCheckout?: boolean;
   attributionRule?: AttributionRule;
   defaultBranch?: string;
   enabled?: boolean;
@@ -315,9 +323,10 @@ export class RepositoriesRepository {
       .prepare(
         `INSERT INTO repositories (
           id, url, owner, name, local_path, category, guidelines_summary,
+          guidelines_inspected, managed_checkout,
           attribution_rule, default_branch, enabled, last_scanned_at,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         id,
@@ -327,6 +336,8 @@ export class RepositoriesRepository {
         input.localPath ?? null,
         input.category,
         input.guidelinesSummary ?? "",
+        input.guidelinesInspected ? 1 : 0,
+        input.managedCheckout ? 1 : 0,
         input.attributionRule ?? "require_claim_comment",
         input.defaultBranch ?? "main",
         input.enabled === false ? 0 : 1,
@@ -351,6 +362,8 @@ export class RepositoriesRepository {
          SET local_path = ?,
              category = ?,
              guidelines_summary = ?,
+             guidelines_inspected = ?,
+             managed_checkout = ?,
              attribution_rule = ?,
              default_branch = ?,
              enabled = ?,
@@ -362,6 +375,20 @@ export class RepositoriesRepository {
         patch.localPath !== undefined ? patch.localPath : existing.localPath,
         patch.category ?? existing.category,
         patch.guidelinesSummary ?? existing.guidelinesSummary,
+        patch.guidelinesInspected !== undefined
+          ? patch.guidelinesInspected
+            ? 1
+            : 0
+          : existing.guidelinesInspected
+            ? 1
+            : 0,
+        patch.managedCheckout !== undefined
+          ? patch.managedCheckout
+            ? 1
+            : 0
+          : existing.managedCheckout
+            ? 1
+            : 0,
         patch.attributionRule ?? existing.attributionRule,
         patch.defaultBranch ?? existing.defaultBranch,
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
@@ -393,11 +420,11 @@ export class RepositoriesRepository {
   }
 
   /**
-   * Returns true if a running checker run currently references this repo in its queue.
+   * Returns true if a running or queued checker run currently references this repo in its queue.
    */
   hasRunningCheckerForRepo(repoId: string): boolean {
     const rows = this.db
-      .prepare("SELECT queue_snapshot_json FROM checker_runs WHERE status = 'running'")
+      .prepare("SELECT queue_snapshot_json FROM checker_runs WHERE status IN ('running', 'queued')")
       .all() as Array<{ queue_snapshot_json: string }>;
     for (const row of rows) {
       const queue = safeJsonParse<CheckerQueueItem[]>(row.queue_snapshot_json, []);
@@ -701,7 +728,11 @@ export class CheckerRunsRepository {
       this.db.exec("COMMIT;");
       return created;
     } catch (error) {
-      this.db.exec("ROLLBACK;");
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
       throw error;
     }
   }
@@ -802,9 +833,15 @@ export interface UpdateKanbanTaskInput {
 export class KanbanTasksRepository {
   constructor(private readonly db: DatabaseSync) {}
 
-  list(filter?: { status?: TaskStatus; repoId?: string; category?: RepoCategory }): KanbanTask[] {
+  list(filter?: {
+    status?: TaskStatus;
+    repoId?: string;
+    category?: RepoCategory;
+    limit?: number;
+    offset?: number;
+  }): KanbanTask[] {
     const clauses: string[] = [];
-    const params: string[] = [];
+    const params: Array<string | number> = [];
 
     if (filter?.status) {
       clauses.push("status = ?");
@@ -820,8 +857,21 @@ export class KanbanTasksRepository {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    let limitClause = "";
+    if (typeof filter?.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0) {
+      limitClause = " LIMIT ?";
+      params.push(Math.min(1_000, Math.floor(filter.limit)));
+      if (
+        typeof filter?.offset === "number" &&
+        Number.isFinite(filter.offset) &&
+        filter.offset >= 0
+      ) {
+        limitClause += " OFFSET ?";
+        params.push(Math.floor(filter.offset));
+      }
+    }
     const rows = this.db
-      .prepare(`SELECT * FROM kanban_tasks ${where} ORDER BY updated_at DESC`)
+      .prepare(`SELECT * FROM kanban_tasks ${where} ORDER BY updated_at DESC${limitClause}`)
       .all(...params) as unknown as KanbanTaskRow[];
     return rows.map(mapKanbanTask);
   }
@@ -989,7 +1039,11 @@ export class KanbanTasksRepository {
       this.db.exec("COMMIT;");
       return updated;
     } catch (error) {
-      this.db.exec("ROLLBACK;");
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
       throw error;
     }
   }
@@ -1015,7 +1069,11 @@ export class KanbanTasksRepository {
       this.db.exec("COMMIT;");
       return updated;
     } catch (error) {
-      this.db.exec("ROLLBACK;");
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
       throw error;
     }
   }
@@ -1044,9 +1102,12 @@ export class ActivityEventsRepository {
   }
 
   listSince(sinceIso: string, limit = 1000): ActivityEvent[] {
+    // Select the most recent `limit` rows, then order chronologically ascending.
     const rows = this.db
       .prepare(
-        "SELECT * FROM activity_events WHERE created_at >= ? ORDER BY created_at ASC LIMIT ?",
+        `SELECT * FROM (
+           SELECT * FROM activity_events WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?
+         ) ORDER BY created_at ASC`,
       )
       .all(sinceIso, limit) as unknown as ActivityEventRow[];
     return rows.map(mapActivityEvent);

@@ -48,11 +48,13 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
   const rawText = await response.text();
   let parsed: unknown = null;
+  let parseFailed = false;
   if (rawText) {
     try {
       parsed = JSON.parse(rawText);
     } catch {
       parsed = null;
+      parseFailed = true;
     }
   }
 
@@ -65,24 +67,32 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiClientError(message, response.status, errPayload?.code);
   }
 
+  if (response.status !== 204 && (parseFailed || !rawText)) {
+    throw new ApiClientError(
+      "Expected JSON response from server.",
+      response.status,
+      "INVALID_JSON",
+    );
+  }
+
   return parsed as T;
 }
 
 export const apiClient = {
-  getHealth(): Promise<HealthResponse> {
-    return requestJson<HealthResponse>("/api/health");
+  getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    return requestJson<HealthResponse>("/api/health", { signal });
   },
 
-  getOverview(): Promise<OverviewResponse> {
-    return requestJson<OverviewResponse>("/api/overview");
+  getOverview(signal?: AbortSignal): Promise<OverviewResponse> {
+    return requestJson<OverviewResponse>("/api/overview", { signal });
   },
 
-  getDiagnostics(): Promise<DiagnosticsResponse> {
-    return requestJson<DiagnosticsResponse>("/api/diagnostics");
+  getDiagnostics(signal?: AbortSignal): Promise<DiagnosticsResponse> {
+    return requestJson<DiagnosticsResponse>("/api/diagnostics", { signal });
   },
 
-  listRepos(): Promise<Repository[]> {
-    return requestJson<Repository[]>("/api/repos");
+  listRepos(signal?: AbortSignal): Promise<Repository[]> {
+    return requestJson<Repository[]>("/api/repos", { signal });
   },
 
   createRepo(payload: CreateRepoRequest): Promise<Repository> {
@@ -111,8 +121,8 @@ export const apiClient = {
     });
   },
 
-  listBots(): Promise<AgentBot[]> {
-    return requestJson<AgentBot[]>("/api/bots");
+  listBots(signal?: AbortSignal): Promise<AgentBot[]> {
+    return requestJson<AgentBot[]>("/api/bots", { signal });
   },
 
   updateBot(id: string, payload: UpdateBotRequest): Promise<AgentBot> {
@@ -122,8 +132,8 @@ export const apiClient = {
     });
   },
 
-  listRoutines(): Promise<ScheduledRoutine[]> {
-    return requestJson<ScheduledRoutine[]>("/api/routines");
+  listRoutines(signal?: AbortSignal): Promise<ScheduledRoutine[]> {
+    return requestJson<ScheduledRoutine[]>("/api/routines", { signal });
   },
 
   createRoutine(payload: CreateRoutineRequest): Promise<ScheduledRoutine> {
@@ -146,8 +156,8 @@ export const apiClient = {
     });
   },
 
-  listCheckerRuns(): Promise<CheckerRun[]> {
-    return requestJson<CheckerRun[]>("/api/checker/runs");
+  listCheckerRuns(signal?: AbortSignal): Promise<CheckerRun[]> {
+    return requestJson<CheckerRun[]>("/api/checker/runs", { signal });
   },
 
   triggerCheckerRun(
@@ -167,17 +177,17 @@ export const apiClient = {
     });
   },
 
-  listTasks(query: ListTasksQuery = {}): Promise<KanbanTask[]> {
+  listTasks(query: ListTasksQuery = {}, signal?: AbortSignal): Promise<KanbanTask[]> {
     const params = new URLSearchParams();
     if (query.status) params.set("status", query.status);
     if (query.repoId) params.set("repoId", query.repoId);
     if (query.category) params.set("category", query.category);
     const qs = params.toString();
-    return requestJson<KanbanTask[]>(qs ? `/api/tasks?${qs}` : "/api/tasks");
+    return requestJson<KanbanTask[]>(qs ? `/api/tasks?${qs}` : "/api/tasks", { signal });
   },
 
-  getTask(id: string): Promise<KanbanTask> {
-    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}`);
+  getTask(id: string, signal?: AbortSignal): Promise<KanbanTask> {
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}`, { signal });
   },
 
   replanTask(id: string, payload: ReplanTaskRequest): Promise<KanbanTask> {

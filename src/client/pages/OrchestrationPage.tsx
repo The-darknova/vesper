@@ -15,7 +15,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { DiagnosticsResponse } from "../../shared/api.js";
 import { describeCronExpression } from "../../shared/cron-schedule.js";
 import type {
@@ -58,11 +58,20 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busyBotId, setBusyBotId] = useState<string | null>(null);
-  const [busyRoutineId, setBusyRoutineId] = useState<string | null>(null);
+  const [busyBotIds, setBusyBotIds] = useState<Set<string>>(() => new Set());
+  const [busyRoutineIds, setBusyRoutineIds] = useState<Set<string>>(() => new Set());
+  const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set());
   const [runningChecker, setRunningChecker] = useState(false);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
+
+  const dirtyBotIdsRef = useRef<Set<string>>(dirtyBotIds);
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  useEffect(() => {
+    dirtyBotIdsRef.current = dirtyBotIds;
+  }, [dirtyBotIds]);
 
   const [routineName, setRoutineName] = useState("");
   const [cronExpression, setCronExpression] = useState("every:15m");
@@ -76,24 +85,29 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [editRoutineCategory, setEditRoutineCategory] = useState<RoutineCategoryFilter>("all");
 
   const loadAll = useCallback(async () => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    setRefreshing(true);
+
     try {
       setError(null);
-      const [botsData, routinesData, runsData, diagData] = await Promise.all([
-        apiClient.listBots(),
-        apiClient.listRoutines(),
-        apiClient.listCheckerRuns(),
-        apiClient.getDiagnostics().catch(() => null),
+      const [botsData, routinesData, runsData] = await Promise.all([
+        apiClient.listBots(controller.signal),
+        apiClient.listRoutines(controller.signal),
+        apiClient.listCheckerRuns(controller.signal),
       ]);
-      if (diagData) {
-        setDiagnostics(diagData);
-      }
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+      const dirty = dirtyBotIdsRef.current;
       setBots(botsData);
       setBotDrafts((prev) => {
         const next: Record<string, BotDraftState> = {};
         for (const bot of botsData) {
           const existingDraft = prev[bot.id];
           next[bot.id] =
-            dirtyBotIds.has(bot.id) && existingDraft
+            dirty.has(bot.id) && existingDraft
               ? existingDraft
               : {
                   cliProvider: bot.cliProvider,
@@ -110,11 +124,31 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         setExpandedRunId((current) => current ?? firstId);
       }
     } catch (err) {
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load orchestration state.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [dirtyBotIds]);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    apiClient
+      .getDiagnostics(controller.signal)
+      .then((diag) => {
+        if (!controller.signal.aborted) setDiagnostics(diag);
+      })
+      .catch(() => {
+        // Diagnostics are optional telemetry; user can retry via Re-check.
+      });
+    return () => {
+      controller.abort();
+      loadControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -139,7 +173,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       setError(`Bot ${bot.name} uses 'custom' provider and requires a custom command executable.`);
       return;
     }
-    setBusyBotId(bot.id);
+    setBusyBotIds((prev) => new Set(prev).add(bot.id));
     setError(null);
     try {
       const updated = await apiClient.updateBot(bot.id, {
@@ -149,6 +183,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       });
       setBots((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       setDirtyBotIds((prev) => {
+        if (!prev.has(updated.id)) return prev;
         const next = new Set(prev);
         next.delete(updated.id);
         return next;
@@ -165,7 +200,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update bot configuration.");
     } finally {
-      setBusyBotId(null);
+      setBusyBotIds((prev) => {
+        const next = new Set(prev);
+        next.delete(bot.id);
+        return next;
+      });
     }
   };
 
@@ -195,7 +234,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   };
 
   const handleToggleRoutine = async (routine: ScheduledRoutine) => {
-    setBusyRoutineId(routine.id);
+    setBusyRoutineIds((prev) => new Set(prev).add(routine.id));
     setError(null);
     try {
       await apiClient.updateRoutine(routine.id, { enabled: !routine.enabled });
@@ -204,7 +243,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update routine.");
     } finally {
-      setBusyRoutineId(null);
+      setBusyRoutineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(routine.id);
+        return next;
+      });
     }
   };
 
@@ -228,7 +271,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       setError("Routine name and schedule expression are required.");
       return;
     }
-    setBusyRoutineId(routineId);
+    setBusyRoutineIds((prev) => new Set(prev).add(routineId));
     setError(null);
     try {
       await apiClient.updateRoutine(routineId, {
@@ -242,12 +285,16 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update scheduled routine.");
     } finally {
-      setBusyRoutineId(null);
+      setBusyRoutineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(routineId);
+        return next;
+      });
     }
   };
 
   const handleDeleteRoutine = async (routineId: string) => {
-    setBusyRoutineId(routineId);
+    setBusyRoutineIds((prev) => new Set(prev).add(routineId));
     setError(null);
     try {
       await apiClient.deleteRoutine(routineId);
@@ -256,7 +303,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete routine.");
     } finally {
-      setBusyRoutineId(null);
+      setBusyRoutineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(routineId);
+        return next;
+      });
     }
   };
 
@@ -278,6 +329,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   };
 
   const handleCancelCheckerRun = async (runId: string) => {
+    setCancellingRunIds((prev) => new Set(prev).add(runId));
     setError(null);
     try {
       await apiClient.cancelCheckerRun(runId);
@@ -285,6 +337,12 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       onMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to cancel Checker run.");
+    } finally {
+      setCancellingRunIds((prev) => {
+        const next = new Set(prev);
+        next.delete(runId);
+        return next;
+      });
     }
   };
 
@@ -318,7 +376,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
             onClick={() => void loadAll()}
             className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#14161C] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#1C1F28] transition-colors"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
             Refresh
           </button>
           <button
@@ -428,7 +486,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                   model: bot.model,
                   customCommand: bot.customCommand ?? "",
                 };
-                const isBusy = busyBotId === bot.id;
+                const isBusy = busyBotIds.has(bot.id);
                 const isDirty = dirtyBotIds.has(bot.id);
 
                 return (
@@ -483,7 +541,9 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         value={draft.cliProvider}
                         onChange={(e) => {
                           const value = e.target.value as CliProvider;
-                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
+                          setDirtyBotIds((prev) =>
+                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                          );
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
@@ -510,7 +570,9 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         placeholder="default model"
                         onChange={(e) => {
                           const value = e.target.value;
-                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
+                          setDirtyBotIds((prev) =>
+                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                          );
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
@@ -535,7 +597,9 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         }
                         onChange={(e) => {
                           const value = e.target.value;
-                          setDirtyBotIds((prev) => new Set(prev).add(bot.id));
+                          setDirtyBotIds((prev) =>
+                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                          );
                           setBotDrafts((prev) => ({
                             ...prev,
                             [bot.id]: {
@@ -667,7 +731,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         ) : (
           <div className="space-y-2">
             {routines.map((routine) => {
-              const isBusy = busyRoutineId === routine.id;
+              const isBusy = busyRoutineIds.has(routine.id);
               const isEditing = editingRoutineId === routine.id;
               return (
                 <div
@@ -848,12 +912,13 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                   data-testid={`checker-run-${run.id}`}
                   className="rounded-2xl border border-white/[0.07] bg-[#0B0C10]/90 overflow-hidden"
                 >
-                  <button
-                    type="button"
-                    onClick={() => setExpandedRunId(isExpanded ? null : run.id)}
-                    className="w-full px-4 py-3.5 text-left flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.03] transition-colors"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-full px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.03] transition-colors">
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => setExpandedRunId(isExpanded ? null : run.id)}
+                      className="flex flex-1 items-center gap-2.5 min-w-0 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-[#9B8CFF] rounded-lg"
+                    >
                       {isExpanded ? (
                         <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
                       ) : (
@@ -876,18 +941,16 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                       <span className="text-xs text-zinc-200 truncate">
                         {run.summary || run.id}
                       </span>
-                    </div>
+                    </button>
                     <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-500 whitespace-nowrap">
                       {run.status === "running" && (
                         <button
                           type="button"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleCancelCheckerRun(run.id);
-                          }}
-                          className="rounded-full border border-rose-400/40 bg-rose-400/10 px-2.5 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-400/20"
+                          disabled={cancellingRunIds.has(run.id)}
+                          onClick={() => void handleCancelCheckerRun(run.id)}
+                          className="rounded-full border border-rose-400/40 bg-rose-400/10 px-2.5 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
                         >
-                          Cancel
+                          {cancellingRunIds.has(run.id) ? "Cancelling..." : "Cancel"}
                         </button>
                       )}
                       <span>
@@ -895,7 +958,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                         {formatTimestamp(run.startedAt)}
                       </span>
                     </div>
-                  </button>
+                  </div>
 
                   {isExpanded && (
                     <div className="border-t border-white/[0.06] p-4 space-y-4">

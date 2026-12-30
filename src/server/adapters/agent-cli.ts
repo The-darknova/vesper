@@ -151,7 +151,9 @@ function buildProviderCommand(
       return { ok: true, bin: "agy", args };
     }
     case "opencode": {
-      return { ok: true, bin: "opencode", args: ["-p", prompt, "--auto"] };
+      const args = ["-p", prompt, "--auto"];
+      if (cleanModel) args.push("--model", cleanModel);
+      return { ok: true, bin: "opencode", args };
     }
     case "custom": {
       const validated = validateCustomCommand(customCommand);
@@ -164,7 +166,8 @@ function buildProviderCommand(
           error: "Custom CLI provider requires a non-empty customCommand executable.",
         };
       }
-      return { ok: true, bin: validated.value, args: [prompt] };
+      const args = prompt.startsWith("-") ? ["--", prompt] : [prompt];
+      return { ok: true, bin: validated.value, args };
     }
   }
 }
@@ -217,6 +220,7 @@ export class NodeAgentCliRunner implements AgentCliRunner {
       cwd: request.cwd,
       env,
       timeoutMs,
+      signal: request.signal,
     });
 
     const extracted = extractStructuredJson(res.stdout);

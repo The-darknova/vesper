@@ -232,14 +232,14 @@ class ContractAgentCliDouble implements AgentCliRunner {
       command: request.provider,
       args: ["-p", request.prompt],
       exitCode: override.exitCode ?? 0,
-      stdout: override.stdout ?? '{"summary": "Completed agent execution"}',
+      stdout: override.stdout ?? '{"summary": "Completed agent execution", "passed": true}',
       stderr: override.stderr ?? "",
       durationMs: override.durationMs ?? 12,
       timedOut: override.timedOut ?? false,
       parsedJson:
         override.parsedJson !== undefined
           ? override.parsedJson
-          : { summary: "Completed agent execution" },
+          : { summary: "Completed agent execution", passed: true },
       errorMessage: override.errorMessage ?? null,
     };
   }
@@ -481,7 +481,11 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
 
     const updatedRoutine = repos.routines.getById(dueRoutine.id);
     expect(updatedRoutine?.lastRunAt).toBe(base.toISOString());
-    expect(updatedRoutine?.nextRunAt).toBe("2026-06-01T09:10:00.000Z");
+    expect(updatedRoutine?.nextRunAt).not.toBeNull();
+    // Scheduler recomputes nextRunAt past wall-clock completion time so slow runs do not immediately re-fire.
+    expect(Date.parse(updatedRoutine?.nextRunAt ?? "")).toBeGreaterThanOrEqual(
+      Date.now() + 9 * 60_000,
+    );
 
     const runs = repos.checkerRuns.list();
     expect(runs.length).toBe(2);

@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -72,4 +73,24 @@ export function isManagedRepoPath(
   const root = path.resolve(expandHomeDir(reposDir));
   const resolved = path.resolve(candidatePath);
   return resolved.startsWith(`${root}${path.sep}`);
+}
+
+/**
+ * Verifies realpath containment inside `reposDir` before destructive filesystem operations
+ * so symlinks under `reposDir` cannot escape to arbitrary host paths.
+ */
+export async function isRealManagedRepoPath(
+  reposDir: string,
+  candidatePath: string | null | undefined,
+): Promise<boolean> {
+  if (!isManagedRepoPath(reposDir, candidatePath) || !candidatePath) {
+    return false;
+  }
+  try {
+    const realRoot = await fs.realpath(path.resolve(expandHomeDir(reposDir)));
+    const realCandidate = await fs.realpath(path.resolve(candidatePath));
+    return realCandidate.startsWith(`${realRoot}${path.sep}`);
+  } catch {
+    return false;
+  }
 }

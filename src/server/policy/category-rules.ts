@@ -9,7 +9,14 @@ import type {
   InspectedItem,
   PolicyGuardResult,
 } from "../../shared/contracts.js";
-import type { AttributionRule, KanbanTask, Repository } from "../../shared/types.js";
+import type {
+  AttributionRule,
+  KanbanTask,
+  RepoCategory,
+  Repository,
+  RiskTier,
+  TaskActionType,
+} from "../../shared/types.js";
 
 const GUIDELINE_CANDIDATE_FILES = [
   "CONTRIBUTING.md",
@@ -20,9 +27,40 @@ const GUIDELINE_CANDIDATE_FILES = [
 ];
 
 const CLAIM_COMMENT_RE = /\b(claim|claimed|claiming|working on|taking this|i'll take|assign me)\b/i;
+const NEGATED_CLAIM_RE =
+  /\b(not|don't|do not|never|cannot|can't|won't|stopped)\s+(claim|claimed|claiming|working on|taking this|assign)\b/i;
 const APPROVAL_LABEL_RE = /^(approved|ready|accepted|claimed-approved|ready-to-implement)$/i;
 const MAINTAINER_APPROVAL_RE =
   /\b(approved|go ahead|feel free to open|you can work on|assigned to you|lgtm to implement)\b/i;
+const NEGATED_APPROVAL_RE =
+  /\b(not|don't|do not|never|cannot|can't|won't)\s+(approved|approve|go ahead)\b/i;
+const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/**
+ * Deterministically maps (category, actionType) to its policy-mandated RiskTier.
+ * Never allow untrusted LLM output to downgrade a risk tier.
+ */
+export function computeRiskTierForAction(
+  category: RepoCategory,
+  actionType: TaskActionType,
+): RiskTier {
+  switch (actionType) {
+    case "internal_triage":
+    case "code_review":
+    case "e2e_verification":
+      return "safe_internal";
+    case "validated_merge":
+      return category === "maintainer" ? "safe_validated_merge" : "external_public_action";
+    case "conflict_resolution":
+    case "public_comment":
+    case "claim_or_attribution":
+    case "open_pr":
+    case "iterate_pr":
+    case "file_issue":
+    case "reject_pr":
+      return "external_public_action";
+  }
+}
 
 const CHECK_PATTERNS: Array<{ pattern: RegExp; command: string }> = [
   { pattern: /\bpnpm\s+test\b/i, command: "pnpm test" },
@@ -82,23 +120,52 @@ function detectRequiredChecksFromText(combinedText: string): string[] {
   return Array.from(found);
 }
 
-export function isIssueAttributionSatisfied(rule: AttributionRule, issue: GhIssueDetail): boolean {
+export function isIssueAttributionSatisfied(
+  rule: AttributionRule,
+  issue: GhIssueDetail,
+  authenticatedUser?: string | null,
+): boolean {
+  const authUserLower = authenticatedUser?.trim().toLowerCase() || null;
+  const assignedToMe = authUserLower
+    ? issue.assignees.some((a) => a.toLowerCase() === authUserLower)
+    : issue.assignees.length > 0;
+  const assignedToOther = authUserLower !== null && issue.assignees.length > 0 && !assignedToMe;
+
   switch (rule) {
     case "none":
       return true;
     case "auto_assign":
-      return issue.assignees.length > 0;
-    case "require_claim_comment":
-      return (
-        issue.assignees.length > 0 ||
-        issue.comments.some((comment) => CLAIM_COMMENT_RE.test(comment.body))
-      );
-    case "require_maintainer_approval":
-      return (
-        issue.assignees.length > 0 ||
-        issue.labels.some((label) => APPROVAL_LABEL_RE.test(label)) ||
-        issue.comments.some((comment) => MAINTAINER_APPROVAL_RE.test(comment.body))
-      );
+      return assignedToMe;
+    case "require_claim_comment": {
+      if (assignedToMe) return true;
+      if (assignedToOther) return false;
+      return issue.comments.some((comment) => {
+        if (NEGATED_CLAIM_RE.test(comment.body)) return false;
+        if (!CLAIM_COMMENT_RE.test(comment.body)) return false;
+        if (authUserLower && comment.author.toLowerCase() !== authUserLower) {
+          return false;
+        }
+        return true;
+      });
+    }
+    case "require_maintainer_approval": {
+      if (assignedToMe) return true;
+      if (assignedToOther) return false;
+      if (issue.labels.some((label) => APPROVAL_LABEL_RE.test(label))) {
+        return true;
+      }
+      return issue.comments.some((comment) => {
+        if (NEGATED_APPROVAL_RE.test(comment.body)) return false;
+        if (!MAINTAINER_APPROVAL_RE.test(comment.body)) return false;
+        if (
+          comment.authorAssociation &&
+          !MAINTAINER_ASSOCIATIONS.has(comment.authorAssociation.toUpperCase())
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
   }
 }
 
@@ -183,7 +250,7 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
     task: KanbanTask,
     gh: GhAdapter,
   ): Promise<PolicyGuardResult> {
-    if (task.category !== "contributor") {
+    if (repo.category !== "contributor" && task.category !== "contributor") {
       return {
         allowed: true,
         attributionVerified: task.attributionVerified,
@@ -202,7 +269,8 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
       };
     }
 
-    if (!task.guidelinesChecked) {
+    const guidelinesOk = task.guidelinesChecked || repo.guidelinesInspected === true;
+    if (!guidelinesOk) {
       return {
         allowed: false,
         attributionVerified: task.attributionVerified,
@@ -221,21 +289,18 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
       };
     }
 
-    if (task.attributionVerified) {
-      return {
-        allowed: true,
-        attributionVerified: true,
-        guidelinesChecked: true,
-        blockingReason: null,
-      };
-    }
-
     if (task.sourceType === "issue") {
       const issueNumber = parseIssueNumber(task.sourceRef);
       if (issueNumber !== null) {
+        let authenticatedUser: string | null = null;
+        try {
+          authenticatedUser = (await gh.getAuthenticatedUser?.()) ?? null;
+        } catch {
+          authenticatedUser = null;
+        }
         try {
           const liveIssue = await gh.viewIssue(`${repo.owner}/${repo.name}`, issueNumber);
-          if (isIssueAttributionSatisfied(repo.attributionRule, liveIssue)) {
+          if (isIssueAttributionSatisfied(repo.attributionRule, liveIssue, authenticatedUser)) {
             return {
               allowed: true,
               attributionVerified: true,
@@ -243,10 +308,26 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
               blockingReason: null,
             };
           }
+          return {
+            allowed: false,
+            attributionVerified: false,
+            guidelinesChecked: true,
+            blockingReason:
+              "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.",
+          };
         } catch {
           // If live refresh fails, remain blocked so unverified contributor work cannot proceed.
         }
       }
+    }
+
+    if (task.attributionVerified) {
+      return {
+        allowed: true,
+        attributionVerified: true,
+        guidelinesChecked: true,
+        blockingReason: null,
+      };
     }
 
     return {
@@ -259,7 +340,7 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
   }
 
   evaluateCategoryProposal(repo: Repository, item: InspectedItem): CategoryProposal {
-    const guidelinesChecked = item.guidelinesInspected || repo.guidelinesSummary.trim().length > 0;
+    const guidelinesChecked = item.guidelinesInspected || repo.guidelinesInspected === true;
 
     if (repo.category === "maintainer") {
       return this.evaluateMaintainerProposal(repo, item, guidelinesChecked);

@@ -15,6 +15,9 @@ export interface UseSseResult {
   lastEventAt: string | null;
 }
 
+const MIN_RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 30_000;
+
 export function useSse(options: UseSseOptions = {}): UseSseResult {
   const { onActivity, onStateChanged, enabled = true } = options;
   const [status, setStatus] = useState<SseConnectionStatus>(
@@ -39,12 +42,32 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
       return;
     }
 
-    setStatus("reconnecting");
-    const source = new EventSource("/api/events/stream");
-
+    let disposed = false;
+    let source: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
     let wasDisconnected = false;
 
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const detachAndClose = () => {
+      if (!source) return;
+      source.removeEventListener("open", handleOpen);
+      source.removeEventListener("error", handleError);
+      source.removeEventListener("ping", handlePing);
+      source.removeEventListener("activity", handleActivity as EventListener);
+      source.removeEventListener("state_changed", handleStateChanged as EventListener);
+      source.close();
+      source = null;
+    };
+
     const markConnectedAndReconcile = () => {
+      retryAttempt = 0;
       setStatus("connected");
       if (wasDisconnected) {
         wasDisconnected = false;
@@ -56,14 +79,29 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
       }
     };
 
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer !== null) return;
+      const baseDelay = Math.min(MAX_RETRY_DELAY_MS, MIN_RETRY_DELAY_MS * 2 ** retryAttempt);
+      retryAttempt += 1;
+      const jitter = Math.floor(Math.random() * 250);
+      setStatus("reconnecting");
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!disposed) {
+          connect();
+        }
+      }, baseDelay + jitter);
+    };
+
     const handleOpen = () => {
       markConnectedAndReconcile();
     };
 
     const handleError = () => {
       wasDisconnected = true;
-      if (source.readyState === EventSource.CLOSED) {
-        setStatus("disconnected");
+      if (source && source.readyState === EventSource.CLOSED) {
+        detachAndClose();
+        scheduleReconnect();
       } else {
         setStatus("reconnecting");
       }
@@ -76,8 +114,7 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
 
     const handleActivity = (rawEvent: MessageEvent<string>) => {
       markConnectedAndReconcile();
-      const now = new Date().toISOString();
-      setLastEventAt(now);
+      setLastEventAt(new Date().toISOString());
       try {
         const parsed = JSON.parse(rawEvent.data) as ActivityEvent;
         activityCallbackRef.current?.(parsed);
@@ -88,8 +125,7 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
 
     const handleStateChanged = (rawEvent: MessageEvent<string>) => {
       markConnectedAndReconcile();
-      const now = new Date().toISOString();
-      setLastEventAt(now);
+      setLastEventAt(new Date().toISOString());
       try {
         const parsed = JSON.parse(rawEvent.data) as SseStateChangedPayload;
         stateCallbackRef.current?.(parsed);
@@ -98,19 +134,24 @@ export function useSse(options: UseSseOptions = {}): UseSseResult {
       }
     };
 
-    source.addEventListener("open", handleOpen);
-    source.addEventListener("error", handleError);
-    source.addEventListener("ping", handlePing);
-    source.addEventListener("activity", handleActivity as EventListener);
-    source.addEventListener("state_changed", handleStateChanged as EventListener);
+    const connect = () => {
+      if (disposed) return;
+      detachAndClose();
+      setStatus("reconnecting");
+      source = new EventSource("/api/events/stream");
+      source.addEventListener("open", handleOpen);
+      source.addEventListener("error", handleError);
+      source.addEventListener("ping", handlePing);
+      source.addEventListener("activity", handleActivity as EventListener);
+      source.addEventListener("state_changed", handleStateChanged as EventListener);
+    };
+
+    connect();
 
     return () => {
-      source.removeEventListener("open", handleOpen);
-      source.removeEventListener("error", handleError);
-      source.removeEventListener("ping", handlePing);
-      source.removeEventListener("activity", handleActivity as EventListener);
-      source.removeEventListener("state_changed", handleStateChanged as EventListener);
-      source.close();
+      disposed = true;
+      clearRetryTimer();
+      detachAndClose();
       setStatus("disconnected");
     };
   }, [enabled]);

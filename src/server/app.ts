@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import type {
   AgentCliRunner,
@@ -127,6 +128,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return allowedHosts.has(hostname);
   };
 
+  app.use(
+    "/api/*",
+    bodyLimit({
+      maxSize: 512 * 1024,
+      onError: (c) => {
+        return c.json({ error: "Request body too large.", code: "PAYLOAD_TOO_LARGE" }, 413);
+      },
+    }),
+  );
+
   app.use("/api/*", async (c, next) => {
     const hostHeader = c.req.header("host");
     if (hostHeader && !isAllowedHostname(hostHeader)) {
@@ -134,6 +145,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     }
     const method = c.req.method.toUpperCase();
     if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
+      const secFetchSite = c.req.header("sec-fetch-site")?.toLowerCase();
+      if (secFetchSite === "cross-site") {
+        return c.json({ error: "Forbidden cross-site request.", code: "ORIGIN_FORBIDDEN" }, 403);
+      }
       const originHeader = c.req.header("origin");
       if (originHeader) {
         try {
@@ -158,6 +173,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     c.header("X-Frame-Options", "DENY");
     c.header("Referrer-Policy", "no-referrer");
     c.header("Cross-Origin-Resource-Policy", "same-origin");
+    c.header(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+    );
     if (c.req.path.startsWith("/api/") && c.req.path !== "/api/events/stream") {
       c.header("Cache-Control", "no-store");
     }
@@ -167,8 +186,9 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     if (err instanceof HTTPException) {
       return c.json({ error: err.message }, err.status);
     }
-    const message = err instanceof Error ? err.message : "Internal server error";
-    return c.json({ error: message }, 500);
+    const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    process.stderr.write(`Unhandled API error: ${detail}\n`);
+    return c.json({ error: "Internal server error" }, 500);
   });
 
   app.route("/api", createOverviewRoutes({ db, repos, scheduler, telemetry, reposDir, dbPath }));
@@ -180,6 +200,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       policy,
       telemetry,
       reposDir,
+      repoLocks,
+      pipeline,
     }),
   );
   app.route("/api", createOrchestrationRoutes({ repos, checker, telemetry }));
@@ -213,6 +235,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const close = (): void => {
     if (closed) return;
     closed = true;
+    jobs.cancelAll();
     notifier.stop();
     scheduler.stop();
     db.close();

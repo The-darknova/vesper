@@ -184,7 +184,7 @@ jobs:
           node-version: "22"
 
       - name: Download built dist artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: vesper-dist
           path: dist

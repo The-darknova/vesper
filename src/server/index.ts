@@ -11,6 +11,31 @@ const hostname = process.env.VESPER_HOST || "127.0.0.1";
 
 const instance = createApp({ startScheduler: true });
 
+let shuttingDown = false;
+let server: ReturnType<typeof serve> | null = null;
+
+function shutdown(signal: string, exitCode = 0): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  process.stdout.write(`Received ${signal}; shutting down Vesper...\n`);
+  instance.scheduler.stop();
+  instance.telemetry.closeStreams();
+  const activeServer = server;
+  if (!activeServer) {
+    instance.close();
+    process.exit(exitCode);
+  }
+  activeServer.close(() => {
+    instance.close();
+    process.exit(exitCode);
+  });
+  (activeServer as { closeAllConnections?: () => void }).closeAllConnections?.();
+  setTimeout(() => {
+    instance.close();
+    process.exit(1);
+  }, 5_000).unref();
+}
+
 process.on("unhandledRejection", (reason) => {
   const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
   process.stderr.write(`Unhandled promise rejection: ${detail}\n`);
@@ -19,10 +44,10 @@ process.on("unhandledRejection", (reason) => {
 process.on("uncaughtException", (error) => {
   const detail = error.stack ?? error.message;
   process.stderr.write(`Uncaught exception: ${detail}\n`);
-  shutdown("uncaughtException");
+  shutdown("uncaughtException", 1);
 });
 
-const server = serve(
+server = serve(
   {
     fetch: instance.app.fetch,
     port,
@@ -35,23 +60,5 @@ const server = serve(
   },
 );
 
-let shuttingDown = false;
-function shutdown(signal: string): void {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  process.stdout.write(`Received ${signal}; shutting down Vesper...\n`);
-  instance.scheduler.stop();
-  instance.telemetry.closeStreams();
-  server.close(() => {
-    instance.close();
-    process.exit(0);
-  });
-  (server as { closeAllConnections?: () => void }).closeAllConnections?.();
-  setTimeout(() => {
-    instance.close();
-    process.exit(1);
-  }, 5_000).unref();
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT", 0));
+process.on("SIGTERM", () => shutdown("SIGTERM", 0));

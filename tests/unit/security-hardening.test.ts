@@ -7,7 +7,7 @@ import { NodeAgentCliRunner } from "../../src/server/adapters/agent-cli.js";
 import { NodeGitAdapter } from "../../src/server/adapters/git.js";
 import { runCommand } from "../../src/server/adapters/process.js";
 import { createApp } from "../../src/server/app.js";
-import { initializeDatabase } from "../../src/server/db/client.js";
+import { initializeDatabase, openDatabase } from "../../src/server/db/client.js";
 import { createRepositories, type DbRepositories } from "../../src/server/db/repositories.js";
 import { evaluateRiskGate } from "../../src/server/engine/gating.js";
 import { OrchestratorEngine } from "../../src/server/engine/orchestrator.js";
@@ -1075,5 +1075,62 @@ describe("Security Hardening & Production Audit Regressions", () => {
     telemetry.closeStreams();
     telemetry.closeStreams();
     expect(closedCount).toBe(1);
+  });
+
+  it("pre-prod audit: IPv6 VESPER_ALLOWED_HOSTS normalization and SQLite WAL/SHM 0600 permissions", async () => {
+    const dbFile = path.join(tmpDir, "wal-perms.db");
+    const testDb = openDatabase(dbFile);
+    try {
+      expect(fs.statSync(dbFile).mode & 0o777).toBe(0o600);
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${dbFile}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          expect(fs.statSync(sidecar).mode & 0o777).toBe(0o600);
+        }
+      }
+    } finally {
+      testDb.close();
+    }
+
+    const prevAllowed = process.env.VESPER_ALLOWED_HOSTS;
+    process.env.VESPER_ALLOWED_HOSTS = "vesper.internal,2001:db8::1";
+    const { app, close } = createApp({
+      dbPath: path.join(tmpDir, "ipv6-http.db"),
+      reposDir: path.join(tmpDir, "ipv6-repos"),
+      startScheduler: false,
+    });
+    try {
+      const ipv6Health = await app.request("/api/health", {
+        headers: { host: "[2001:db8::1]:3001" },
+      });
+      expect(ipv6Health.status).toBe(200);
+
+      const allowedIpv6Origin = await app.request("/api/repos", {
+        method: "POST",
+        headers: {
+          host: "[2001:db8::1]:3001",
+          origin: "http://[2001:db8::1]:3001",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      // Passes origin check and fails validation (400), not 403 ORIGIN_FORBIDDEN.
+      expect(allowedIpv6Origin.status).toBe(400);
+
+      const blockedIpv6Origin = await app.request("/api/repos", {
+        method: "POST",
+        headers: {
+          host: "[2001:db8::1]:3001",
+          origin: "http://[2001:db8::2]:3001",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      expect(blockedIpv6Origin.status).toBe(403);
+    } finally {
+      close();
+      if (prevAllowed === undefined) delete process.env.VESPER_ALLOWED_HOSTS;
+      else process.env.VESPER_ALLOWED_HOSTS = prevAllowed;
+    }
   });
 });

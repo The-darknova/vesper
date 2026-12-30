@@ -113,20 +113,32 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const app = new Hono();
 
   const allowedHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  const addAllowedHost = (raw: string): void => {
+    const host = raw.trim().toLowerCase();
+    if (!host || host === "0.0.0.0" || host === "::" || host === "[::]") return;
+    if (host.startsWith("[") && host.endsWith("]")) {
+      const bare = host.slice(1, -1);
+      if (bare && bare !== "::") {
+        allowedHosts.add(host);
+        allowedHosts.add(bare);
+      }
+      return;
+    }
+    if ((host.match(/:/g)?.length ?? 0) >= 2) {
+      allowedHosts.add(host);
+      allowedHosts.add(`[${host}]`);
+      return;
+    }
+    allowedHosts.add(host);
+  };
   const configuredHost = process.env.VESPER_HOST?.trim().toLowerCase();
-  if (
-    configuredHost &&
-    configuredHost !== "0.0.0.0" &&
-    configuredHost !== "::" &&
-    configuredHost !== "[::]"
-  ) {
-    allowedHosts.add(configuredHost);
+  if (configuredHost) {
+    addAllowedHost(configuredHost);
   }
   const extraHosts = process.env.VESPER_ALLOWED_HOSTS?.trim();
   if (extraHosts) {
     for (const raw of extraHosts.split(",")) {
-      const host = raw.trim().toLowerCase();
-      if (host) allowedHosts.add(host);
+      addAllowedHost(raw);
     }
   }
 

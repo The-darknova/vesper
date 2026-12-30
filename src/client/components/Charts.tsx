@@ -582,7 +582,7 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
             <div
               data-testid="timeseries-tooltip"
               style={tooltipAlignStyle}
-              className="pointer-events-none absolute top-0 z-20 min-w-[216px] rounded-2xl border border-white/15 bg-[#161822]/96 backdrop-blur-md px-3.5 py-2.5 text-[11px] font-mono text-zinc-100 shadow-[0_18px_40px_rgba(0,0,0,0.6)]"
+              className="pointer-events-none absolute top-0 z-20 min-w-[248px] rounded-2xl border border-white/15 bg-[#161822]/96 backdrop-blur-md px-3.5 py-2.5 text-[11px] font-mono text-zinc-100 shadow-[0_18px_40px_rgba(0,0,0,0.6)]"
             >
               <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-white/[0.08]">
                 <span className="font-semibold text-white whitespace-nowrap">
@@ -610,7 +610,7 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
                         val > 0 ? "text-zinc-100" : "text-zinc-500"
                       }`}
                     >
-                      <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${meta.dotClass} ${
                             val > 0 ? "opacity-100" : "opacity-40 shadow-none"

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Vesper</title>
+  <defs>
+    <mask id="vesper-md-cut">
+      <rect width="64" height="64" fill="#FFFFFF" />
+      <path d="M18 17L32 43L46 17" stroke="#000000" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+    </mask>
+  </defs>
+  <path
+    d="M32 5C34.5 22 42 29.5 59 32C42 34.5 34.5 42 32 59C29.5 42 22 34.5 5 32C22 29.5 29.5 22 32 5Z"
+    fill="#090A0D"
+    mask="url(#vesper-md-cut)"
+  />
+  <circle cx="32" cy="24" r="3.6" fill="#090A0D" />
+</svg>

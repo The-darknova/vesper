@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Vesper</title>
+  <defs>
+    <linearGradient id="vesper-bg-grad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#191B24" />
+      <stop offset="1" stop-color="#0B0C10" />
+    </linearGradient>
+    <linearGradient id="vesper-border-grad" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="rgba(255,255,255,0.22)" />
+      <stop offset="0.5" stop-color="rgba(155,140,255,0.18)" />
+      <stop offset="1" stop-color="rgba(52,211,153,0.22)" />
+    </linearGradient>
+    <linearGradient id="vesper-icon-star-grad" x1="16" y1="12" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E5E0FF" />
+      <stop offset="0.5" stop-color="#9B8CFF" />
+      <stop offset="1" stop-color="#34D399" />
+    </linearGradient>
+    <mask id="vesper-icon-cut">
+      <rect width="64" height="64" fill="#FFFFFF" />
+      <path d="M18 17L32 43L46 17" stroke="#000000" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+    </mask>
+  </defs>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#vesper-bg-grad)" stroke="url(#vesper-border-grad)" stroke-width="1.5" />
+  <g transform="translate(32 32) scale(0.82) translate(-32 -32)">
+    <path
+      d="M32 5C34.5 22 42 29.5 59 32C42 34.5 34.5 42 32 59C29.5 42 22 34.5 5 32C22 29.5 29.5 22 32 5Z"
+      fill="url(#vesper-icon-star-grad)"
+      mask="url(#vesper-icon-cut)"
+    />
+    <circle cx="32" cy="24" r="3.6" fill="#34D399" />
+  </g>
+</svg>

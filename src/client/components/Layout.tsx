@@ -6,7 +6,7 @@ import {
   ShieldAlert,
   Workflow,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 import type { OverviewKpis } from "../../shared/api.js";
 import type {
   AttributionRule,
@@ -253,24 +253,37 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
 }
 
 function VesperLogoMark() {
+  const reactId = useId();
+  const idPrefix = `vesper-logo-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const gradId = `${idPrefix}-grad`;
+  const maskId = `${idPrefix}-mask`;
+
   return (
     <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-[#9B8CFF]/25 via-[#171920] to-emerald-400/20 border border-white/10 flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]">
-      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
-        <path
-          d="M4.5 6.5L12 19L19.5 6.5"
-          stroke="url(#vesper-v-grad)"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        <circle cx="12" cy="7.5" r="2.2" fill="#34D399" />
+      <svg viewBox="0 0 64 64" className="h-6 w-6" fill="none" aria-hidden="true">
         <defs>
-          <linearGradient id="vesper-v-grad" x1="4.5" y1="6.5" x2="19.5" y2="19">
-            <stop stopColor="#CFC7FF" />
-            <stop offset="0.55" stopColor="#9B8CFF" />
+          <linearGradient id={gradId} x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#E5E0FF" />
+            <stop offset="0.5" stopColor="#9B8CFF" />
             <stop offset="1" stopColor="#34D399" />
           </linearGradient>
+          <mask id={maskId}>
+            <rect width="64" height="64" fill="#FFFFFF" />
+            <path
+              d="M18 17L32 43L46 17"
+              stroke="#000000"
+              strokeWidth="5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </mask>
         </defs>
+        <path
+          d="M32 5C34.5 22 42 29.5 59 32C42 34.5 34.5 42 32 59C29.5 42 22 34.5 5 32C22 29.5 29.5 22 32 5Z"
+          fill={`url(#${gradId})`}
+          mask={`url(#${maskId})`}
+        />
+        <circle cx="32" cy="24" r="3.6" fill="#34D399" />
       </svg>
     </div>
   );

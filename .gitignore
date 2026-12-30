@@ -34,3 +34,4 @@ tmp/
 
 # Agent / Worktree Artifacts
 .worktrees/
+.lavish/

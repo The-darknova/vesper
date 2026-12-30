@@ -330,11 +330,12 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
     expect(claudeRes.exitCode).toBe(0);
     expect(claudeRes.args).toEqual([
       "-p",
-      "Triage issue #10",
       "--output-format",
       "json",
       "--model",
       "claude-sonnet",
+      "--",
+      "Triage issue #10",
     ]);
     expect(claudeRes.parsedJson?.provider).toBe("claude");
 
@@ -343,7 +344,7 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
       prompt: "Implement fix",
       model: "gpt-5",
     });
-    expect(codexRes.args).toEqual(["exec", "Implement fix", "--model", "gpt-5"]);
+    expect(codexRes.args).toEqual(["exec", "--model", "gpt-5", "--", "Implement fix"]);
     expect(codexRes.parsedJson?.provider).toBe("codex");
 
     const agyRes = await runner.run({
@@ -353,12 +354,13 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
     });
     expect(agyRes.args).toEqual([
       "-p",
-      "Audit PR #20",
       "--output-format",
       "json",
       "--no-server",
       "--model",
       "gemini-pro",
+      "--",
+      "Audit PR #20",
     ]);
     expect(agyRes.parsedJson?.provider).toBe("agy");
 
@@ -366,7 +368,7 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
       provider: "opencode",
       prompt: "Run E2E",
     });
-    expect(opencodeRes.args).toEqual(["-p", "Run E2E", "--auto"]);
+    expect(opencodeRes.args).toEqual(["run", "--auto", "--format", "json", "--", "Run E2E"]);
     expect(opencodeRes.parsedJson?.provider).toBe("opencode");
 
     // Fenced JSON extraction

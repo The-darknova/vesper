@@ -316,7 +316,13 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
               "CONTRIBUTION_ATTRIBUTION_REQUIRED: Repository guidelines require claiming or attribution approval before starting implementation.",
           };
         } catch {
-          // If live refresh fails, remain blocked so unverified contributor work cannot proceed.
+          return {
+            allowed: false,
+            attributionVerified: false,
+            guidelinesChecked: true,
+            blockingReason:
+              "CONTRIBUTION_ATTRIBUTION_UNVERIFIED: Unable to verify live issue attribution via GitHub CLI.",
+          };
         }
       }
     }
@@ -524,7 +530,11 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
 
     if (item.sourceType === "issue" && item.issue) {
       const issue = item.issue;
-      const attributed = isIssueAttributionSatisfied(repo.attributionRule, issue);
+      const attributed = isIssueAttributionSatisfied(
+        repo.attributionRule,
+        issue,
+        item.authenticatedUser,
+      );
       if (!attributed) {
         return {
           title: `Claim issue #${issue.number}: ${issue.title}`,
@@ -565,7 +575,11 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
   ): CategoryProposal {
     if (item.sourceType === "issue" && item.issue) {
       const issue = item.issue;
-      const attributed = isIssueAttributionSatisfied(repo.attributionRule, issue);
+      const attributed = isIssueAttributionSatisfied(
+        repo.attributionRule,
+        issue,
+        item.authenticatedUser,
+      );
       if (!attributed) {
         return {
           title: `Claim attribution for #${issue.number}: ${issue.title}`,

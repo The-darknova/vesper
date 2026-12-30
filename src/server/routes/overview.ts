@@ -43,12 +43,37 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
     return c.json(deps.telemetry.buildOverviewResponse());
   });
 
+  const DIAGNOSTICS_CACHE_TTL_MS = 5_000;
+  let cachedDiagnostics: {
+    expiresAt: number;
+    value: Awaited<ReturnType<typeof collectDiagnostics>>;
+  } | null = null;
+  let inFlightDiagnostics: Promise<Awaited<ReturnType<typeof collectDiagnostics>>> | null = null;
+
   router.get("/diagnostics", async (c) => {
-    const diagnostics = await collectDiagnostics({
-      repos: deps.repos,
-      reposDir: deps.reposDir,
-      dbPath: deps.dbPath,
-    });
+    const forceRefresh = c.req.query("refresh") === "true";
+    const now = Date.now();
+    if (!forceRefresh && cachedDiagnostics && cachedDiagnostics.expiresAt > now) {
+      return c.json(cachedDiagnostics.value);
+    }
+    if (!inFlightDiagnostics) {
+      inFlightDiagnostics = collectDiagnostics({
+        repos: deps.repos,
+        reposDir: deps.reposDir,
+        dbPath: deps.dbPath,
+      })
+        .then((result) => {
+          cachedDiagnostics = {
+            expiresAt: Date.now() + DIAGNOSTICS_CACHE_TTL_MS,
+            value: result,
+          };
+          return result;
+        })
+        .finally(() => {
+          inFlightDiagnostics = null;
+        });
+    }
+    const diagnostics = await inFlightDiagnostics;
     return c.json(diagnostics);
   });
 
@@ -60,11 +85,14 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
       return c.json({ error: "Too many active SSE subscribers.", code: "SSE_CAPACITY" }, 503);
     }
 
+    c.header("X-Accel-Buffering", "no");
+
     return streamSSE(c, async (stream) => {
       let closed = false;
       let pendingWrites = 0;
       let writeQueue: Promise<void> = Promise.resolve();
       let unsubscribe: (() => void) | null = null;
+      let unregisterShutdown: (() => void) | null = null;
       let keepAliveTimer: NodeJS.Timeout | null = null;
       let resolveAbort: (() => void) | null = null;
 
@@ -79,6 +107,10 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = null;
+        }
+        if (unregisterShutdown) {
+          unregisterShutdown();
+          unregisterShutdown = null;
         }
         resolveAbort?.();
       };
@@ -107,6 +139,7 @@ export function createOverviewRoutes(deps: OverviewRouteDeps): Hono {
       try {
         stream.onAbort(cleanup);
         c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
+        unregisterShutdown = deps.telemetry.onShutdown(cleanup);
 
         unsubscribe = deps.telemetry.subscribe((ev) => {
           enqueueWrite(() =>

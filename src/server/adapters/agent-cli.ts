@@ -136,23 +136,27 @@ function buildProviderCommand(
 
   switch (provider) {
     case "claude": {
-      const args = ["-p", prompt, "--output-format", "json"];
+      const args = ["-p", "--output-format", "json"];
       if (cleanModel) args.push("--model", cleanModel);
+      args.push("--", prompt);
       return { ok: true, bin: "claude", args };
     }
     case "codex": {
-      const args = ["exec", prompt];
+      const args = ["exec"];
       if (cleanModel) args.push("--model", cleanModel);
+      args.push("--", prompt);
       return { ok: true, bin: "codex", args };
     }
     case "agy": {
-      const args = ["-p", prompt, "--output-format", "json", "--no-server"];
+      const args = ["-p", "--output-format", "json", "--no-server"];
       if (cleanModel) args.push("--model", cleanModel);
+      args.push("--", prompt);
       return { ok: true, bin: "agy", args };
     }
     case "opencode": {
-      const args = ["-p", prompt, "--auto"];
+      const args = ["run", "--auto", "--format", "json"];
       if (cleanModel) args.push("--model", cleanModel);
+      args.push("--", prompt);
       return { ok: true, bin: "opencode", args };
     }
     case "custom": {

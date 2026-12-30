@@ -42,6 +42,7 @@ function toHourBucketIso(timestampIso: string): string {
 
 export class TelemetryService {
   private readonly subscribers = new Set<TelemetryListener>();
+  private readonly shutdownHandlers = new Set<() => void>();
   private readonly repos: DbRepositories;
 
   constructor(
@@ -60,6 +61,25 @@ export class TelemetryService {
 
   getSubscriberCount(): number {
     return this.subscribers.size;
+  }
+
+  onShutdown(handler: () => void): () => void {
+    this.shutdownHandlers.add(handler);
+    return () => {
+      this.shutdownHandlers.delete(handler);
+    };
+  }
+
+  closeStreams(): void {
+    const handlers = Array.from(this.shutdownHandlers);
+    this.shutdownHandlers.clear();
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch {
+        // Ignore shutdown callback errors during process teardown.
+      }
+    }
   }
 
   emitActivity(input: CreateActivityEventInput): ActivityEvent {

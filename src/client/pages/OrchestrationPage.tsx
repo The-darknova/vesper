@@ -349,7 +349,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const handleRefreshDiagnostics = async () => {
     setCheckingDiagnostics(true);
     try {
-      const diag = await apiClient.getDiagnostics();
+      const diag = await apiClient.getDiagnostics(undefined, { refresh: true });
       setDiagnostics(diag);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to run preflight diagnostics.");

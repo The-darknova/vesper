@@ -37,6 +37,26 @@ export class GhAdapterError extends Error {
   }
 }
 
+const VALID_REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+function assertValidRepoSlug(repoSlug: string): void {
+  const trimmed = repoSlug.trim();
+  if (!VALID_REPO_SLUG_RE.test(trimmed) || trimmed.startsWith("-") || trimmed.includes("..")) {
+    throw new GhAdapterError(`Invalid repository slug: '${repoSlug}'`, {
+      exitCode: 1,
+      stderr: `Invalid repository slug: '${repoSlug}'`,
+      command: "gh",
+      args: [],
+    });
+  }
+}
+
+function sanitizeGhArgList(items: string[]): string[] {
+  return items
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && !item.startsWith("-"));
+}
+
 type RawRecord = Record<string, unknown>;
 
 function extractAuthor(val: unknown): string {
@@ -241,6 +261,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async listIssues(repoSlug: string): Promise<GhIssue[]> {
+    assertValidRepoSlug(repoSlug);
     const args = [
       "issue",
       "list",
@@ -257,6 +278,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async viewIssue(repoSlug: string, number: number): Promise<GhIssueDetail> {
+    assertValidRepoSlug(repoSlug);
     const args = [
       "issue",
       "view",
@@ -276,6 +298,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async commentIssue(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
+    assertValidRepoSlug(repoSlug);
     const args = ["issue", "comment", String(number), "--repo", repoSlug, "--body", body];
     const stdout = (await this.execGh(args)).trim();
     const fallbackUrl = `https://github.com/${repoSlug}/issues/${number}`;
@@ -291,7 +314,9 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async labelIssue(repoSlug: string, number: number, labels: string[]): Promise<{ ok: boolean }> {
-    if (labels.length === 0) return { ok: true };
+    assertValidRepoSlug(repoSlug);
+    const safeLabels = sanitizeGhArgList(labels);
+    if (safeLabels.length === 0) return { ok: true };
     const args = [
       "issue",
       "edit",
@@ -299,7 +324,7 @@ export class NodeGhAdapter implements GhAdapter {
       "--repo",
       repoSlug,
       "--add-label",
-      labels.join(","),
+      safeLabels.join(","),
     ];
     await this.execGh(args);
     return { ok: true };
@@ -310,7 +335,9 @@ export class NodeGhAdapter implements GhAdapter {
     number: number,
     assignees: string[],
   ): Promise<{ ok: boolean }> {
-    if (assignees.length === 0) return { ok: true };
+    assertValidRepoSlug(repoSlug);
+    const safeAssignees = sanitizeGhArgList(assignees);
+    if (safeAssignees.length === 0) return { ok: true };
     const args = [
       "issue",
       "edit",
@@ -318,13 +345,14 @@ export class NodeGhAdapter implements GhAdapter {
       "--repo",
       repoSlug,
       "--add-assignee",
-      assignees.join(","),
+      safeAssignees.join(","),
     ];
     await this.execGh(args);
     return { ok: true };
   }
 
   async listPrs(repoSlug: string): Promise<GhPullRequest[]> {
+    assertValidRepoSlug(repoSlug);
     const args = [
       "pr",
       "list",
@@ -341,6 +369,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async viewPr(repoSlug: string, number: number): Promise<GhPullRequestDetail> {
+    assertValidRepoSlug(repoSlug);
     const args = [
       "pr",
       "view",
@@ -361,6 +390,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async commentPr(repoSlug: string, number: number, body: string): Promise<{ url: string }> {
+    assertValidRepoSlug(repoSlug);
     const args = ["pr", "comment", String(number), "--repo", repoSlug, "--body", body];
     const stdout = (await this.execGh(args)).trim();
     const fallbackUrl = `https://github.com/${repoSlug}/pull/${number}`;
@@ -381,6 +411,7 @@ export class NodeGhAdapter implements GhAdapter {
     event: GhReviewEvent,
     body: string,
   ): Promise<{ ok: boolean }> {
+    assertValidRepoSlug(repoSlug);
     const flag =
       event === "APPROVE"
         ? "--approve"
@@ -393,6 +424,7 @@ export class NodeGhAdapter implements GhAdapter {
   }
 
   async closePr(repoSlug: string, number: number, comment?: string): Promise<{ ok: boolean }> {
+    assertValidRepoSlug(repoSlug);
     const args = ["pr", "close", String(number), "--repo", repoSlug];
     if (comment && comment.trim().length > 0) {
       args.push("--comment", comment);
@@ -406,6 +438,7 @@ export class NodeGhAdapter implements GhAdapter {
     number: number,
     method: GhMergeMethod,
   ): Promise<{ merged: boolean; message: string }> {
+    assertValidRepoSlug(repoSlug);
     const flag = method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge";
     const args = ["pr", "merge", String(number), "--repo", repoSlug, flag];
     const stdout = (await this.execGh(args)).trim();
@@ -428,9 +461,11 @@ export class NodeGhAdapter implements GhAdapter {
     body: string,
     labels: string[] = [],
   ): Promise<{ number: number; url: string }> {
+    assertValidRepoSlug(repoSlug);
+    const safeLabels = sanitizeGhArgList(labels);
     const args = ["issue", "create", "--repo", repoSlug, "--title", title, "--body", body];
-    if (labels.length > 0) {
-      args.push("--label", labels.join(","));
+    if (safeLabels.length > 0) {
+      args.push("--label", safeLabels.join(","));
     }
     const stdout = (await this.execGh(args)).trim();
     if (stdout.startsWith("{")) {
@@ -457,6 +492,7 @@ export class NodeGhAdapter implements GhAdapter {
     head: string,
     base: string,
   ): Promise<{ number: number; url: string }> {
+    assertValidRepoSlug(repoSlug);
     const args = [
       "pr",
       "create",
@@ -500,7 +536,9 @@ export class NodeGhAdapter implements GhAdapter {
 
   async ensureFork(
     repoSlug: string,
+    preferSsh = false,
   ): Promise<{ forkOwner: string; forkSlug: string; cloneUrl: string } | null> {
+    assertValidRepoSlug(repoSlug);
     const forkOwner = await this.getAuthenticatedUser();
     if (!forkOwner) return null;
     const repoName = repoSlug.split("/")[1];
@@ -511,24 +549,42 @@ export class NodeGhAdapter implements GhAdapter {
       // Fork may already exist; resolve actual coordinates below.
     }
     let forkSlug = `${forkOwner}/${repoName}`;
+    let sshUrl = `git@github.com:${forkSlug}.git`;
+    let httpsUrl = `https://github.com/${forkSlug}.git`;
     try {
       const viewOut = (
-        await this.execGh(["repo", "view", forkSlug, "--json", "nameWithOwner"])
+        await this.execGh(["repo", "view", forkSlug, "--json", "nameWithOwner,sshUrl,url"])
       ).trim();
       if (viewOut.startsWith("{")) {
-        const parsed = this.parseJson<{ nameWithOwner?: string }>(viewOut, ["repo", "view"]);
+        const parsed = this.parseJson<{
+          nameWithOwner?: string;
+          sshUrl?: string;
+          url?: string;
+        }>(viewOut, ["repo", "view"]);
         if (parsed.nameWithOwner?.includes("/")) {
           forkSlug = parsed.nameWithOwner;
         }
+        if (typeof parsed.sshUrl === "string" && parsed.sshUrl.trim()) {
+          sshUrl = parsed.sshUrl.trim();
+        } else {
+          sshUrl = `git@github.com:${forkSlug}.git`;
+        }
+        const safeWebUrl = toSafeHttpUrl(parsed.url);
+        if (safeWebUrl) {
+          const clean = safeWebUrl.replace(/\/+$/, "");
+          httpsUrl = clean.endsWith(".git") ? clean : `${clean}.git`;
+        } else {
+          httpsUrl = `https://github.com/${forkSlug}.git`;
+        }
       }
     } catch {
-      // Use default computed forkSlug when view fails.
+      // Use default computed fork coordinates when view fails.
     }
     const resolvedOwner = forkSlug.split("/")[0] || forkOwner;
     return {
       forkOwner: resolvedOwner,
       forkSlug,
-      cloneUrl: `https://github.com/${forkSlug}.git`,
+      cloneUrl: preferSsh ? sshUrl : httpsUrl,
     };
   }
 }

@@ -113,8 +113,34 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const app = new Hono();
 
   const allowedHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  const addAllowedHost = (raw: string): void => {
+    const host = raw.trim().toLowerCase();
+    if (!host || host === "0.0.0.0" || host === "::" || host === "[::]") return;
+    if (host.startsWith("[") && host.endsWith("]")) {
+      const bare = host.slice(1, -1);
+      if (bare && bare !== "::") {
+        allowedHosts.add(host);
+        allowedHosts.add(bare);
+      }
+      return;
+    }
+    if ((host.match(/:/g)?.length ?? 0) >= 2) {
+      allowedHosts.add(host);
+      allowedHosts.add(`[${host}]`);
+      return;
+    }
+    allowedHosts.add(host);
+  };
   const configuredHost = process.env.VESPER_HOST?.trim().toLowerCase();
-  if (configuredHost) allowedHosts.add(configuredHost);
+  if (configuredHost) {
+    addAllowedHost(configuredHost);
+  }
+  const extraHosts = process.env.VESPER_ALLOWED_HOSTS?.trim();
+  if (extraHosts) {
+    for (const raw of extraHosts.split(",")) {
+      addAllowedHost(raw);
+    }
+  }
 
   const isAllowedHostname = (rawHost: string): boolean => {
     const trimmed = rawHost.trim().toLowerCase();
@@ -162,6 +188,21 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         } catch {
           return c.json({ error: "Invalid origin header.", code: "ORIGIN_FORBIDDEN" }, 403);
         }
+      } else {
+        const refererHeader = c.req.header("referer");
+        if (refererHeader) {
+          try {
+            const refererHost = new URL(refererHeader).hostname.toLowerCase();
+            if (!allowedHosts.has(refererHost)) {
+              return c.json(
+                { error: "Forbidden cross-origin referer.", code: "ORIGIN_FORBIDDEN" },
+                403,
+              );
+            }
+          } catch {
+            return c.json({ error: "Invalid referer header.", code: "ORIGIN_FORBIDDEN" }, 403);
+          }
+        }
       }
     }
     return next();
@@ -173,9 +214,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     c.header("X-Frame-Options", "DENY");
     c.header("Referrer-Policy", "no-referrer");
     c.header("Cross-Origin-Resource-Policy", "same-origin");
+    c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     c.header(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+      "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
     );
     if (c.req.path.startsWith("/api/") && c.req.path !== "/api/events/stream") {
       c.header("Cache-Control", "no-store");
@@ -238,6 +280,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     jobs.cancelAll();
     notifier.stop();
     scheduler.stop();
+    telemetry.closeStreams();
     db.close();
   };
 

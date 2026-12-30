@@ -66,18 +66,33 @@ export interface GitAdapter {
     branchName: string,
     create?: boolean,
   ): Promise<{ ok: boolean; branch: string; stderr: string }>;
+  commitLocal?(
+    repoPath: string,
+    branchName: string,
+    message: string,
+  ): Promise<{ committed: boolean; commitSha: string | null; message: string }>;
   commitAndPush(
     repoPath: string,
     branchName: string,
     message: string,
   ): Promise<GitCommitPushResult>;
+  pushBranchToRemote?(
+    repoPath: string,
+    remoteName: string,
+    remoteUrl: string,
+    branchName: string,
+  ): Promise<{ pushed: boolean; message: string }>;
   detectMergeConflicts(
     repoPath: string,
     baseBranch: string,
     headRef: string,
   ): Promise<GitConflictResult>;
   getLogSummary(repoPath: string, limit?: number): Promise<string[]>;
-  runWorkspaceChecks(repoPath: string, commandTokens?: string[]): Promise<GitCheckResult>;
+  runWorkspaceChecks(
+    repoPath: string,
+    commandTokens?: string[],
+    signal?: AbortSignal,
+  ): Promise<GitCheckResult>;
   fetchPrHead?(
     repoPath: string,
     prNumber: number,
@@ -167,6 +182,10 @@ export interface GhAdapter {
     base: string,
   ): Promise<{ number: number; url: string }>;
   getAuthenticatedUser?(): Promise<string | null>;
+  ensureFork?(
+    repoSlug: string,
+    preferSsh?: boolean,
+  ): Promise<{ forkOwner: string; forkSlug: string; cloneUrl: string } | null>;
 }
 
 export interface AgentCliRunRequest {
@@ -219,6 +238,7 @@ export interface InspectedItem {
   pr?: GhPullRequestDetail;
   e2eFailureSummary?: string;
   guidelinesInspected: boolean;
+  authenticatedUser?: string | null;
 }
 
 export interface CategoryProposal {

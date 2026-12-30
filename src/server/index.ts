@@ -5,12 +5,49 @@ import { loadVesperEnv } from "./config/env.js";
 loadVesperEnv();
 
 const parsedPort = Number.parseInt(process.env.PORT ?? "3001", 10);
-const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3001;
+const port =
+  Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3001;
 const hostname = process.env.VESPER_HOST || "127.0.0.1";
 
 const instance = createApp({ startScheduler: true });
 
-const server = serve(
+let shuttingDown = false;
+let server: ReturnType<typeof serve> | null = null;
+
+function shutdown(signal: string, exitCode = 0): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  process.stdout.write(`Received ${signal}; shutting down Vesper...\n`);
+  instance.scheduler.stop();
+  instance.telemetry.closeStreams();
+  const activeServer = server;
+  if (!activeServer) {
+    instance.close();
+    process.exit(exitCode);
+  }
+  activeServer.close(() => {
+    instance.close();
+    process.exit(exitCode);
+  });
+  (activeServer as { closeAllConnections?: () => void }).closeAllConnections?.();
+  setTimeout(() => {
+    instance.close();
+    process.exit(1);
+  }, 5_000).unref();
+}
+
+process.on("unhandledRejection", (reason) => {
+  const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+  process.stderr.write(`Unhandled promise rejection: ${detail}\n`);
+});
+
+process.on("uncaughtException", (error) => {
+  const detail = error.stack ?? error.message;
+  process.stderr.write(`Uncaught exception: ${detail}\n`);
+  shutdown("uncaughtException", 1);
+});
+
+server = serve(
   {
     fetch: instance.app.fetch,
     port,
@@ -23,21 +60,5 @@ const server = serve(
   },
 );
 
-let shuttingDown = false;
-function shutdown(signal: string): void {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  process.stdout.write(`Received ${signal}; shutting down Vesper...\n`);
-  instance.scheduler.stop();
-  server.close(() => {
-    instance.close();
-    process.exit(0);
-  });
-  setTimeout(() => {
-    instance.close();
-    process.exit(1);
-  }, 5_000).unref();
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT", 0));
+process.on("SIGTERM", () => shutdown("SIGTERM", 0));

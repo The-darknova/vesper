@@ -15,6 +15,16 @@ export interface RecoveryReport {
 export const SERVER_RESTART_BLOCKING_REASON =
   "SERVER_RESTART_RECOVERY: Task execution was interrupted by a process restart.";
 
+function tightenDbFilePermissions(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.chmodSync(filePath, 0o600);
+    }
+  } catch {
+    // Best-effort permission tightening on non-POSIX or restricted filesystems.
+  }
+}
+
 export function openDatabase(dbPath?: string): DatabaseSync {
   const resolvedDbPath = resolveDbPath(dbPath);
   if (resolvedDbPath !== ":memory:") {
@@ -23,9 +33,14 @@ export function openDatabase(dbPath?: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(resolvedDbPath);
+  if (resolvedDbPath !== ":memory:") {
+    tightenDbFilePermissions(resolvedDbPath);
+  }
   db.exec("PRAGMA busy_timeout = 5000;");
   if (resolvedDbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
+    tightenDbFilePermissions(`${resolvedDbPath}-wal`);
+    tightenDbFilePermissions(`${resolvedDbPath}-shm`);
   }
   db.exec("PRAGMA foreign_keys = ON;");
   return db;

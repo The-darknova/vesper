@@ -510,6 +510,7 @@ export class CheckerEngine {
             sourceRef: String(issue.number),
             issue,
             guidelinesInspected: isGuidelinesInspected,
+            authenticatedUser,
           },
           { issueNumber: issue.number, labels: issue.labels, assignees: issue.assignees },
         ),
@@ -532,6 +533,7 @@ export class CheckerEngine {
             sourceRef: String(pr.number),
             pr,
             guidelinesInspected: isGuidelinesInspected,
+            authenticatedUser,
           },
           {
             prNumber: pr.number,

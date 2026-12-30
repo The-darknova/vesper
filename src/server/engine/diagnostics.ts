@@ -1,6 +1,7 @@
 import type { DiagnosticsResponse, DiagnosticToolStatus } from "../../shared/api.js";
 import type { SubprocessRunner } from "../../shared/contracts.js";
 import type { CliProvider } from "../../shared/types.js";
+import { validateCustomCommand } from "../../shared/validation.js";
 import { NodeSubprocessRunner } from "../adapters/process.js";
 import type { DbRepositories } from "../db/repositories.js";
 
@@ -70,12 +71,32 @@ export async function collectDiagnostics(
   const providerProbes: Array<Promise<DiagnosticToolStatus>> = [];
 
   for (const bot of bots) {
-    const bin =
-      agentOverride && agentOverride.length > 0
-        ? agentOverride
-        : bot.cliProvider === "custom"
-          ? bot.customCommand?.trim() || ""
-          : bot.cliProvider;
+    const hasOverride = Boolean(agentOverride && agentOverride.length > 0);
+    let bin = "";
+    if (hasOverride && agentOverride) {
+      bin = agentOverride;
+    } else if (bot.cliProvider === "custom") {
+      const validated = validateCustomCommand(bot.customCommand);
+      if (!validated.ok) {
+        const key = `${bot.cliProvider}:invalid:${bot.customCommand ?? ""}`;
+        if (!seenTargets.has(key)) {
+          seenTargets.add(key);
+          providerProbes.push(
+            Promise.resolve({
+              name: bot.cliProvider,
+              bin: "(invalid)",
+              available: false,
+              detail: validated.error,
+              provider: bot.cliProvider,
+            }),
+          );
+        }
+        continue;
+      }
+      bin = validated.value ?? "";
+    } else {
+      bin = bot.cliProvider;
+    }
     const key = `${bot.cliProvider}:${bin}`;
     if (seenTargets.has(key)) continue;
     seenTargets.add(key);

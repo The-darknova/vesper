@@ -7,7 +7,11 @@ import type { CreateRepoRequest, DeleteRepoResponse, UpdateRepoRequest } from ".
 import type { CategoryPolicyEngine, GitAdapter } from "../../shared/contracts.js";
 import type { AttributionRule, RepoCategory } from "../../shared/types.js";
 import { isPlainObject, parseRepoUrl, validateBranchName } from "../../shared/validation.js";
-import { isRealManagedRepoPath, resolveRepoCheckoutPath } from "../config/repos-dir.js";
+import {
+  isManagedRepoPath,
+  isRealManagedRepoPath,
+  resolveRepoCheckoutPath,
+} from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
 import type { ExecutionPipeline } from "../engine/pipeline.js";
 import type { RepoLockManager } from "../engine/repo-lock.js";
@@ -117,110 +121,124 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: "cloneNow must be a boolean." }, 400);
     }
 
-    const existingDup =
-      deps.repos.repos.getByUrl(parsedUrl.value.normalizedUrl) ??
-      deps.repos.repos.getBySlug(parsedUrl.value.owner, parsedUrl.value.name);
-    if (existingDup) {
-      return c.json(
-        {
-          error: `Repository ${parsedUrl.value.slug} is already registered.`,
-          code: "REPO_DUPLICATE",
-        },
-        409,
-      );
-    }
-
-    const repoId = randomUUID();
-    let localPath: string | null = null;
-    let managedCheckout = false;
-    let inspectionTarget = parsedUrl.value.slug;
-
-    const targetPath = resolveRepoCheckoutPath(
-      deps.reposDir,
-      parsedUrl.value.owner,
-      parsedUrl.value.name,
-    );
-
-    if (parsedUrl.value.isLocal) {
-      const candidatePath = toLocalFsPath(parsedUrl.value.normalizedUrl);
-      try {
-        const cloneResult = await deps.git.ensureClone(
-          parsedUrl.value.normalizedUrl,
-          targetPath,
-          defaultBranch,
-        );
-        localPath = cloneResult.repoPath;
-        managedCheckout = cloneResult.cloned;
-        inspectionTarget = cloneResult.repoPath;
-      } catch {
-        if (await isDirectory(candidatePath)) {
-          localPath = candidatePath;
-          managedCheckout = false;
-          inspectionTarget = candidatePath;
-        }
-      }
-    } else if (body.cloneNow === true) {
-      try {
-        const cloneResult = await deps.git.ensureClone(
-          parsedUrl.value.normalizedUrl,
-          targetPath,
-          defaultBranch,
-        );
-        localPath = cloneResult.repoPath;
-        managedCheckout = cloneResult.cloned;
-        inspectionTarget = cloneResult.repoPath;
-      } catch {
-        return c.json(
-          {
-            error: `Failed to clone ${parsedUrl.value.slug}. Verify repository URL, permissions, and network access.`,
-            code: "REPO_CLONE_FAILED",
-          },
-          422,
-        );
-      }
-    }
-
-    let guidelinesSummary = "";
-    let guidelinesInspected = false;
-    let detectedRule: AttributionRule = "require_claim_comment";
-    try {
-      const inspection = await deps.policy.inspectGuidelines(inspectionTarget);
-      guidelinesSummary = inspection.guidelinesSummary;
-      guidelinesInspected = inspection.guidelinesFound;
-      detectedRule = inspection.detectedAttributionRule;
-    } catch {
-      guidelinesSummary = "";
-    }
-
-    let created: ReturnType<typeof deps.repos.repos.create>;
-    try {
-      created = deps.repos.repos.create({
-        id: repoId,
-        url: parsedUrl.value.normalizedUrl,
-        owner: parsedUrl.value.owner,
-        name: parsedUrl.value.name,
-        localPath,
-        category: body.category,
-        guidelinesSummary,
-        guidelinesInspected,
-        managedCheckout,
-        attributionRule: body.attributionRule ?? detectedRule,
-        defaultBranch,
-        enabled: body.enabled ?? true,
-      });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (msg.includes("UNIQUE constraint failed")) {
-        return c.json(
-          {
+    const registerWork = async () => {
+      const existingDup =
+        deps.repos.repos.getByUrl(parsedUrl.value.normalizedUrl) ??
+        deps.repos.repos.getBySlug(parsedUrl.value.owner, parsedUrl.value.name);
+      if (existingDup) {
+        return {
+          status: 409 as const,
+          body: {
             error: `Repository ${parsedUrl.value.slug} is already registered.`,
             code: "REPO_DUPLICATE",
           },
-          409,
-        );
+        };
       }
-      throw error;
+
+      const repoId = randomUUID();
+      let localPath: string | null = null;
+      let managedCheckout = false;
+      let inspectionTarget = parsedUrl.value.slug;
+
+      const targetPath = resolveRepoCheckoutPath(
+        deps.reposDir,
+        parsedUrl.value.owner,
+        parsedUrl.value.name,
+      );
+
+      if (parsedUrl.value.isLocal) {
+        const candidatePath = toLocalFsPath(parsedUrl.value.normalizedUrl);
+        try {
+          const cloneResult = await deps.git.ensureClone(
+            parsedUrl.value.normalizedUrl,
+            targetPath,
+            defaultBranch,
+          );
+          localPath = cloneResult.repoPath;
+          managedCheckout = isManagedRepoPath(deps.reposDir, cloneResult.repoPath);
+          inspectionTarget = cloneResult.repoPath;
+        } catch {
+          if (await isDirectory(candidatePath)) {
+            localPath = candidatePath;
+            managedCheckout = false;
+            inspectionTarget = candidatePath;
+          }
+        }
+      } else if (body.cloneNow === true) {
+        try {
+          const cloneResult = await deps.git.ensureClone(
+            parsedUrl.value.normalizedUrl,
+            targetPath,
+            defaultBranch,
+          );
+          localPath = cloneResult.repoPath;
+          managedCheckout = isManagedRepoPath(deps.reposDir, cloneResult.repoPath);
+          inspectionTarget = cloneResult.repoPath;
+        } catch {
+          return {
+            status: 422 as const,
+            body: {
+              error: `Failed to clone ${parsedUrl.value.slug}. Verify repository URL, permissions, and network access.`,
+              code: "REPO_CLONE_FAILED",
+            },
+          };
+        }
+      }
+
+      let guidelinesSummary = "";
+      let guidelinesInspected = false;
+      let detectedRule: AttributionRule = "require_claim_comment";
+      try {
+        const inspection = await deps.policy.inspectGuidelines(inspectionTarget);
+        guidelinesSummary = inspection.guidelinesSummary;
+        guidelinesInspected = inspection.guidelinesFound;
+        detectedRule = inspection.detectedAttributionRule;
+      } catch {
+        guidelinesSummary = "";
+      }
+
+      try {
+        const created = deps.repos.repos.create({
+          id: repoId,
+          url: parsedUrl.value.normalizedUrl,
+          owner: parsedUrl.value.owner,
+          name: parsedUrl.value.name,
+          localPath,
+          category: body.category as RepoCategory,
+          guidelinesSummary,
+          guidelinesInspected,
+          managedCheckout,
+          attributionRule: body.attributionRule ?? detectedRule,
+          defaultBranch,
+          enabled: body.enabled ?? true,
+        });
+        return { status: 201 as const, body: created };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg.includes("UNIQUE constraint failed")) {
+          return {
+            status: 409 as const,
+            body: {
+              error: `Repository ${parsedUrl.value.slug} is already registered.`,
+              code: "REPO_DUPLICATE",
+            },
+          };
+        }
+        throw error;
+      }
+    };
+
+    const registerResult = deps.repoLocks
+      ? await deps.repoLocks.withRepoLock(
+          `register:${parsedUrl.value.slug.toLowerCase()}`,
+          registerWork,
+        )
+      : await registerWork();
+
+    if (registerResult.status !== 201) {
+      return c.json(registerResult.body, registerResult.status);
     }
+    const created = registerResult.body;
 
     deps.telemetry.emitActivity({
       repoId: created.id,
@@ -332,25 +350,18 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: `Repository not found: ${id}` }, 404);
     }
 
-    if (
-      deps.repos.repos.hasActiveTaskForRepo(id) ||
-      deps.repos.repos.hasRunningCheckerForRepo(id) ||
-      deps.pipeline?.hasInFlightFinalForRepo(id)
-    ) {
-      return c.json(
-        {
-          error:
-            "Cannot delete repository while it has active executing tasks or a running checker scan.",
-          code: "REPO_IN_USE",
-        },
-        409,
-      );
-    }
+    const deleteWork = async (): Promise<"in_use" | "not_found" | "deleted"> => {
+      if (
+        deps.repos.repos.hasActiveTaskForRepo(id) ||
+        deps.repos.repos.hasRunningCheckerForRepo(id) ||
+        deps.pipeline?.hasInFlightFinalForRepo(id)
+      ) {
+        return "in_use";
+      }
 
-    const deleteWork = async () => {
       const deleted = deps.repos.repos.delete(id);
       if (!deleted) {
-        return false;
+        return "not_found";
       }
 
       if (
@@ -370,13 +381,23 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
           // Best-effort workspace cleanup after DB deletion.
         }
       }
-      return true;
+      return "deleted";
     };
 
-    const deleted = deps.repoLocks
+    const deleteResult = deps.repoLocks
       ? await deps.repoLocks.withRepoLock(id, deleteWork)
       : await deleteWork();
-    if (!deleted) {
+    if (deleteResult === "in_use") {
+      return c.json(
+        {
+          error:
+            "Cannot delete repository while it has active executing tasks or a running checker scan.",
+          code: "REPO_IN_USE",
+        },
+        409,
+      );
+    }
+    if (deleteResult === "not_found") {
       return c.json({ error: `Repository not found: ${id}` }, 404);
     }
 
@@ -413,7 +434,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
             existing.defaultBranch,
           );
           localPath = cloneResult.repoPath;
-          managedCheckout = cloneResult.cloned;
+          managedCheckout = isManagedRepoPath(deps.reposDir, cloneResult.repoPath);
         } catch {
           if (parsedUrl.value.isLocal) {
             const candidate = toLocalFsPath(parsedUrl.value.normalizedUrl);

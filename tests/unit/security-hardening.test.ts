@@ -3,10 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatDurationMs } from "../../src/client/components/Layout.js";
+import { NodeAgentCliRunner } from "../../src/server/adapters/agent-cli.js";
 import { NodeGitAdapter } from "../../src/server/adapters/git.js";
 import { runCommand } from "../../src/server/adapters/process.js";
 import { createApp } from "../../src/server/app.js";
-import { initializeDatabase } from "../../src/server/db/client.js";
+import { initializeDatabase, openDatabase } from "../../src/server/db/client.js";
 import { createRepositories, type DbRepositories } from "../../src/server/db/repositories.js";
 import { evaluateRiskGate } from "../../src/server/engine/gating.js";
 import { OrchestratorEngine } from "../../src/server/engine/orchestrator.js";
@@ -625,5 +626,511 @@ describe("Security Hardening & Production Audit Regressions", () => {
     expect(formatDurationMs(59_940)).toBe("59.9s");
     expect(formatDurationMs(59_960)).toBe("1m 0s");
     expect(formatDurationMs(119_600)).toBe("2m 0s");
+  });
+
+  it("pre-prod audit: CLI arg ordering, leading-dash prompt safety, and opencode run", async () => {
+    const captured: Array<{ bin: string; args: string[] }> = [];
+    const cliRunner = new NodeAgentCliRunner({
+      runner: {
+        async runCommand(bin, args) {
+          captured.push({ bin, args });
+          return {
+            command: bin,
+            args,
+            exitCode: 0,
+            stdout: '{"summary":"ok"}',
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+          };
+        },
+      },
+    });
+    const dashPrompt = "--dangerously-ignore-prompt";
+    await cliRunner.run({ provider: "claude", prompt: dashPrompt, model: "sonnet" });
+    await cliRunner.run({ provider: "codex", prompt: dashPrompt, model: "gpt-5" });
+    await cliRunner.run({ provider: "agy", prompt: dashPrompt, model: "gemini" });
+    await cliRunner.run({ provider: "opencode", prompt: dashPrompt, model: "m1" });
+
+    expect(captured).toEqual([
+      {
+        bin: "claude",
+        args: ["-p", "--output-format", "json", "--model", "sonnet", "--", dashPrompt],
+      },
+      {
+        bin: "codex",
+        args: ["exec", "--model", "gpt-5", "--", dashPrompt],
+      },
+      {
+        bin: "agy",
+        args: [
+          "-p",
+          "--output-format",
+          "json",
+          "--no-server",
+          "--model",
+          "gemini",
+          "--",
+          dashPrompt,
+        ],
+      },
+      {
+        bin: "opencode",
+        args: ["run", "--auto", "--format", "json", "--model", "m1", "--", dashPrompt],
+      },
+    ]);
+  });
+
+  it("pre-prod audit: fork PR conflict detection uses fetched local branch vesper/pr-<N>", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/fork-conflict",
+      owner: "org",
+      name: "fork-conflict",
+      category: "maintainer",
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "pr",
+      sourceRef: "77",
+      title: "Review fork PR #77",
+      description: "Check conflicts on fork PR",
+      proposedAction: "Review PR #77",
+      actionType: "code_review",
+      riskTier: "safe_internal",
+    });
+
+    const detectedHeads: string[] = [];
+    const pipeline = new ExecutionPipeline(
+      repos,
+      makeGitDouble({
+        async fetchPrHead(_repoPath, prNumber, localBranch) {
+          expect(prNumber).toBe(77);
+          return { ok: true, branch: localBranch, stderr: "" };
+        },
+        async detectMergeConflicts(_repoPath, _base, headRef) {
+          detectedHeads.push(headRef);
+          return { hasConflicts: false, conflictFiles: [], summary: "Clean" };
+        },
+      }),
+      makeGhDouble({
+        async viewPr(repoSlug, number) {
+          return {
+            number,
+            title: "Fork PR",
+            state: "OPEN",
+            author: "external",
+            headRefName: "fork-only-branch",
+            baseRefName: "main",
+            mergeable: "MERGEABLE",
+            reviewDecision: null,
+            labels: [],
+            url: `https://github.com/${repoSlug}/pull/${number}`,
+            updatedAt: new Date().toISOString(),
+            body: "",
+            comments: [],
+            checksPassing: true,
+          };
+        },
+      }),
+      {
+        async run(req) {
+          return {
+            provider: req.provider,
+            command: req.provider,
+            args: [],
+            exitCode: 0,
+            stdout: '{"passed":true,"summary":"ok"}',
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+            parsedJson: { passed: true, summary: "ok" },
+            errorMessage: null,
+          };
+        },
+      },
+      new DefaultCategoryPolicyEngine(),
+      telemetry,
+      path.join(tmpDir, "ws"),
+    );
+
+    await pipeline.approveAndExecute(task.id);
+    expect(detectedHeads).toEqual(["vesper/pr-77"]);
+  });
+
+  it("pre-prod audit: remote contributor create_pr commits locally and never pushes to upstream origin", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/upstream/oss-project",
+      owner: "upstream",
+      name: "oss-project",
+      category: "contributor",
+      attributionRule: "none",
+      guidelinesInspected: true,
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "contributor",
+      sourceType: "issue",
+      sourceRef: "5",
+      title: "Contributor PR",
+      description: "Must push to fork only",
+      proposedAction: "Open PR",
+      actionType: "open_pr",
+      riskTier: "external_public_action",
+      status: "waiting_for_approval",
+      guidelinesChecked: true,
+      attributionVerified: true,
+    });
+
+    let commitLocalCalled = 0;
+    let commitAndPushCalled = 0;
+    const pipeline = new ExecutionPipeline(
+      repos,
+      makeGitDouble({
+        async commitLocal() {
+          commitLocalCalled += 1;
+          return { committed: true, commitSha: "deadbeef", message: "Committed locally" };
+        },
+        async commitAndPush() {
+          commitAndPushCalled += 1;
+          return { committed: true, pushed: true, commitSha: "deadbeef", message: "pushed" };
+        },
+      }),
+      makeGhDouble({
+        async ensureFork() {
+          return null;
+        },
+      }),
+      {
+        async run(req) {
+          return {
+            provider: req.provider,
+            command: req.provider,
+            args: [],
+            exitCode: 0,
+            stdout: "{}",
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+            parsedJson: null,
+            errorMessage: null,
+          };
+        },
+      },
+      new DefaultCategoryPolicyEngine(),
+      telemetry,
+      path.join(tmpDir, "ws"),
+    );
+
+    const updated = await pipeline.approveFinalExecution(task.id);
+    expect(commitLocalCalled).toBe(1);
+    expect(commitAndPushCalled).toBe(0);
+    expect(updated.status).toBe("waiting_for_approval");
+    expect(updated.blockingReasons.some((r) => r.includes("personal fork"))).toBe(true);
+  });
+
+  it("pre-prod audit: contributor guard fails closed on gh.viewIssue error even with stale attributionVerified", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/upstream/fail-closed",
+      owner: "upstream",
+      name: "fail-closed",
+      category: "contributor",
+      attributionRule: "require_claim_comment",
+      guidelinesInspected: true,
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "contributor",
+      sourceType: "issue",
+      sourceRef: "19",
+      title: "Open PR #19",
+      description: "Live check throws",
+      proposedAction: "Open PR",
+      actionType: "open_pr",
+      riskTier: "external_public_action",
+      guidelinesChecked: true,
+      attributionVerified: true,
+    });
+
+    const policy = new DefaultCategoryPolicyEngine();
+    const guard = await policy.assertContributorPreImplementationGuard(
+      repo,
+      task,
+      makeGhDouble({
+        async viewIssue() {
+          throw new Error("network timeout");
+        },
+      }),
+    );
+    expect(guard.allowed).toBe(false);
+    expect(guard.attributionVerified).toBe(false);
+    expect(guard.blockingReason).toContain("CONTRIBUTION_ATTRIBUTION_UNVERIFIED");
+  });
+
+  it("pre-prod audit: evaluateCategoryProposal scopes attribution to authenticatedUser", () => {
+    const policy = new DefaultCategoryPolicyEngine();
+    const repo = repos.repos.create({
+      url: "https://github.com/upstream/auth-user-prop",
+      owner: "upstream",
+      name: "auth-user-prop",
+      category: "contributor",
+      attributionRule: "require_claim_comment",
+      guidelinesInspected: true,
+    });
+
+    const proposal = policy.evaluateCategoryProposal(repo, {
+      sourceType: "issue",
+      sourceRef: "8",
+      guidelinesInspected: true,
+      authenticatedUser: "alice",
+      issue: {
+        number: 8,
+        title: "Someone else claimed it",
+        state: "OPEN",
+        author: "maintainer",
+        labels: [],
+        assignees: ["bob"],
+        url: "https://github.com/upstream/auth-user-prop/issues/8",
+        updatedAt: new Date().toISOString(),
+        body: "",
+        comments: [
+          {
+            id: "c1",
+            author: "bob",
+            body: "Claiming this issue",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    expect(proposal.actionType).toBe("claim_or_attribution");
+    expect(proposal.attributionVerified).toBe(false);
+  });
+
+  it("pre-prod audit: evaluateRiskGate blocks draftPayload.issueNumber mismatch", () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/issue-target",
+      owner: "org",
+      name: "issue-target",
+      category: "collaborator",
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "collaborator",
+      sourceType: "issue",
+      sourceRef: "14",
+      title: "Comment on #14",
+      description: "Verify target pinning",
+      proposedAction: "Post comment",
+      actionType: "public_comment",
+      riskTier: "external_public_action",
+    });
+
+    const decision = evaluateRiskGate(
+      task,
+      makeWorkerResult({
+        draftPayload: {
+          kind: "comment_issue",
+          repoSlug: "org/issue-target",
+          issueNumber: 99,
+          body: "hijacked",
+        },
+      }),
+      {
+        auditorBotId: "a1",
+        auditorBotName: "Sentinel-Auditor",
+        passed: true,
+        summary: "ok",
+        checksVerified: true,
+        policyCompliant: true,
+        findings: [],
+        durationMs: 1,
+        auditedAt: new Date().toISOString(),
+      },
+      "collaborator",
+    );
+
+    expect(decision.nextStatus).toBe("waiting_for_approval");
+    expect(decision.blockingReasons.some((r) => r.includes("TARGET_MISMATCH"))).toBe(true);
+  });
+
+  it("pre-prod audit: HTTP security headers, Referer CSRF, VESPER_ALLOWED_HOSTS, routine PATCH, and task pagination", async () => {
+    const prevAllowed = process.env.VESPER_ALLOWED_HOSTS;
+    process.env.VESPER_ALLOWED_HOSTS = "vesper.internal";
+    const { app, close } = createApp({
+      dbPath: path.join(tmpDir, "preprod-http.db"),
+      reposDir: path.join(tmpDir, "preprod-repos"),
+      startScheduler: false,
+    });
+    try {
+      const health = await app.request("/api/health", {
+        headers: { host: "vesper.internal:3001" },
+      });
+      expect(health.status).toBe(200);
+      const csp = health.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("base-uri 'self'");
+      expect(csp).toContain("object-src 'none'");
+      expect(csp).toContain("form-action 'self'");
+      expect(health.headers.get("permissions-policy")).toBe(
+        "camera=(), microphone=(), geolocation=()",
+      );
+
+      // Referer CSRF blocked when Origin is absent
+      const badReferer = await app.request("/api/repos", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          referer: "https://evil.example/attack",
+        },
+        body: JSON.stringify({ url: "https://github.com/org/x", category: "maintainer" }),
+      });
+      expect(badReferer.status).toBe(403);
+
+      // Invalid pagination params return 400
+      expect((await app.request("/api/tasks?limit=0")).status).toBe(400);
+      expect((await app.request("/api/tasks?limit=abc")).status).toBe(400);
+      expect((await app.request("/api/tasks?offset=-1")).status).toBe(400);
+
+      // PATCH /api/routines/:id rejects unsatisfiable cron even when disabled
+      const createdRoutine = await app.request("/api/routines", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Weekly",
+          cronExpression: "every:1h",
+          categoryFilter: "all",
+          enabled: true,
+        }),
+      });
+      expect(createdRoutine.status).toBe(201);
+      const routine = (await createdRoutine.json()) as { id: string };
+      const badPatch = await app.request(`/api/routines/${routine.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cronExpression: "0 0 31 2 *", enabled: false }),
+      });
+      expect(badPatch.status).toBe(400);
+    } finally {
+      close();
+      if (prevAllowed === undefined) delete process.env.VESPER_ALLOWED_HOSTS;
+      else process.env.VESPER_ALLOWED_HOSTS = prevAllowed;
+    }
+  });
+
+  it("pre-prod audit: replanTask does not clobber already-running checker bot and closeStreams fires handlers", async () => {
+    const checkerBot = repos.bots.getByRole("checker");
+    expect(checkerBot).not.toBeNull();
+    if (!checkerBot) return;
+    repos.bots.setRunning(checkerBot.id, "Active checker scan", null);
+
+    const repo = repos.repos.create({
+      url: "https://github.com/org/replan-concurrency",
+      owner: "org",
+      name: "replan-concurrency",
+      category: "maintainer",
+    });
+    const task = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "3",
+      title: "Replan while busy",
+      description: "Bot should remain running",
+      proposedAction: "Triage",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+    });
+
+    const orchestrator = new OrchestratorEngine(
+      repos,
+      {
+        async run(req) {
+          return {
+            provider: req.provider,
+            command: req.provider,
+            args: [],
+            exitCode: 0,
+            stdout: "{}",
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+            parsedJson: { orchestratorReply: "Updated" },
+            errorMessage: null,
+          };
+        },
+      },
+      new DefaultCategoryPolicyEngine(),
+      telemetry,
+    );
+
+    await orchestrator.replanTask(task.id, "Keep it concise");
+    const after = repos.bots.getById(checkerBot.id);
+    expect(after?.status).toBe("running");
+    expect(after?.currentActivity).toBe("Active checker scan");
+
+    let closedCount = 0;
+    telemetry.onShutdown(() => {
+      closedCount += 1;
+    });
+    telemetry.closeStreams();
+    telemetry.closeStreams();
+    expect(closedCount).toBe(1);
+  });
+
+  it("pre-prod audit: IPv6 VESPER_ALLOWED_HOSTS normalization and SQLite WAL/SHM 0600 permissions", async () => {
+    const dbFile = path.join(tmpDir, "wal-perms.db");
+    const testDb = openDatabase(dbFile);
+    try {
+      expect(fs.statSync(dbFile).mode & 0o777).toBe(0o600);
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${dbFile}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          expect(fs.statSync(sidecar).mode & 0o777).toBe(0o600);
+        }
+      }
+    } finally {
+      testDb.close();
+    }
+
+    const prevAllowed = process.env.VESPER_ALLOWED_HOSTS;
+    process.env.VESPER_ALLOWED_HOSTS = "vesper.internal,2001:db8::1";
+    const { app, close } = createApp({
+      dbPath: path.join(tmpDir, "ipv6-http.db"),
+      reposDir: path.join(tmpDir, "ipv6-repos"),
+      startScheduler: false,
+    });
+    try {
+      const ipv6Health = await app.request("/api/health", {
+        headers: { host: "[2001:db8::1]:3001" },
+      });
+      expect(ipv6Health.status).toBe(200);
+
+      const allowedIpv6Origin = await app.request("/api/repos", {
+        method: "POST",
+        headers: {
+          host: "[2001:db8::1]:3001",
+          origin: "http://[2001:db8::1]:3001",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      // Passes origin check and fails validation (400), not 403 ORIGIN_FORBIDDEN.
+      expect(allowedIpv6Origin.status).toBe(400);
+
+      const blockedIpv6Origin = await app.request("/api/repos", {
+        method: "POST",
+        headers: {
+          host: "[2001:db8::1]:3001",
+          origin: "http://[2001:db8::2]:3001",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      expect(blockedIpv6Origin.status).toBe(403);
+    } finally {
+      close();
+      if (prevAllowed === undefined) delete process.env.VESPER_ALLOWED_HOSTS;
+      else process.env.VESPER_ALLOWED_HOSTS = prevAllowed;
+    }
   });
 });

@@ -165,12 +165,19 @@ export function createKanbanRoutes(deps: KanbanRouteDeps): Hono {
 
     const limitParam = c.req.query("limit");
     const offsetParam = c.req.query("offset");
+    if (limitParam !== undefined && limitParam !== "" && !/^[1-9]\d*$/.test(limitParam)) {
+      return c.json({ error: "Invalid limit query parameter. Expected positive integer." }, 400);
+    }
+    if (offsetParam !== undefined && offsetParam !== "" && !/^\d+$/.test(offsetParam)) {
+      return c.json(
+        { error: "Invalid offset query parameter. Expected non-negative integer." },
+        400,
+      );
+    }
     const limit =
-      limitParam !== undefined && /^\d+$/.test(limitParam)
-        ? Number.parseInt(limitParam, 10)
-        : undefined;
+      limitParam !== undefined && limitParam !== "" ? Number.parseInt(limitParam, 10) : undefined;
     const offset =
-      offsetParam !== undefined && /^\d+$/.test(offsetParam)
+      offsetParam !== undefined && offsetParam !== ""
         ? Number.parseInt(offsetParam, 10)
         : undefined;
 

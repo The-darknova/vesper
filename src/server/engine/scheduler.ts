@@ -1,45 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { validateCronExpression } from "../../shared/validation.js";
+import { computeNextRunAtIso } from "../../shared/cron-schedule.js";
 import { runDatabaseMaintenance } from "../db/client.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { CheckerConflictError, type CheckerEngine } from "./checker.js";
 import type { TelemetryService } from "./telemetry.js";
-
-function matchesCronField(field: string, value: number, isDayOfWeek = false): boolean {
-  const normalizedValue = isDayOfWeek && value === 0 ? 7 : value;
-  const segments = field.split(",");
-
-  for (const segment of segments) {
-    const [rangePartRaw, stepPartRaw] = segment.split("/");
-    const rangePart = rangePartRaw ?? "*";
-    const step = stepPartRaw ? Number.parseInt(stepPartRaw, 10) : 1;
-    if (!Number.isFinite(step) || step <= 0) continue;
-
-    if (rangePart === "*") {
-      if (value % step === 0) return true;
-      continue;
-    }
-
-    if (rangePart.includes("-")) {
-      const [startStr, endStr] = rangePart.split("-");
-      const start = Number.parseInt(startStr ?? "", 10);
-      const end = Number.parseInt(endStr ?? "", 10);
-      const candidate =
-        isDayOfWeek && start <= 7 && end <= 7 && value === 0 && start > 0 ? normalizedValue : value;
-      if (candidate >= start && candidate <= end && (candidate - start) % step === 0) {
-        return true;
-      }
-      continue;
-    }
-
-    const exact = Number.parseInt(rangePart, 10);
-    if (value === exact || (isDayOfWeek && exact === 7 && value === 0)) {
-      return true;
-    }
-  }
-
-  return false;
-}
 
 export class CronScheduleError extends Error {
   constructor(message: string) {
@@ -53,60 +17,11 @@ export class CronScheduleError extends Error {
  * interval (`every:<N>(s|m|h)`) or 5-field cron (`min hour dom month dow`) schedules.
  */
 export function computeNextRunAt(cronExpression: string, fromDate: Date = new Date()): string {
-  const validation = validateCronExpression(cronExpression);
-  if (!validation.ok) {
-    throw new CronScheduleError(validation.error);
+  const result = computeNextRunAtIso(cronExpression, fromDate);
+  if (!result.ok) {
+    throw new CronScheduleError(result.error);
   }
-
-  const parsed = validation.value;
-  if (parsed.kind === "interval") {
-    return new Date(fromDate.getTime() + parsed.intervalMs).toISOString();
-  }
-
-  const [minuteField, hourField, domField, monthField, dowField] = parsed.fields;
-  const cursor = new Date(fromDate.getTime());
-  cursor.setUTCSeconds(0, 0);
-  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
-
-  const endLimitMs = fromDate.getTime() + 4 * 366 * 24 * 3_600_000;
-  let guard = 0;
-
-  while (cursor.getTime() <= endLimitMs && guard < 100_000) {
-    guard += 1;
-
-    const month = cursor.getUTCMonth() + 1;
-    if (!matchesCronField(monthField, month)) {
-      cursor.setUTCMonth(cursor.getUTCMonth() + 1, 1);
-      cursor.setUTCHours(0, 0, 0, 0);
-      continue;
-    }
-
-    const dom = cursor.getUTCDate();
-    const dow = cursor.getUTCDay();
-    if (!matchesCronField(domField, dom) || !matchesCronField(dowField, dow, true)) {
-      cursor.setUTCDate(cursor.getUTCDate() + 1);
-      cursor.setUTCHours(0, 0, 0, 0);
-      continue;
-    }
-
-    const hour = cursor.getUTCHours();
-    if (!matchesCronField(hourField, hour)) {
-      cursor.setUTCHours(cursor.getUTCHours() + 1, 0, 0, 0);
-      continue;
-    }
-
-    const minute = cursor.getUTCMinutes();
-    if (!matchesCronField(minuteField, minute)) {
-      cursor.setUTCMinutes(cursor.getUTCMinutes() + 1, 0, 0);
-      continue;
-    }
-
-    return cursor.toISOString();
-  }
-
-  throw new CronScheduleError(
-    `Could not find next execution time for cron expression: ${cronExpression}`,
-  );
+  return result.nextRunAt;
 }
 
 export class SchedulerService {

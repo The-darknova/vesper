@@ -5,16 +5,19 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import type { DiagnosticsResponse } from "../../shared/api.js";
+import { describeCronExpression } from "../../shared/cron-schedule.js";
 import type {
   AgentBot,
   CheckerRun,
@@ -30,6 +33,7 @@ import {
   RiskTierBadge,
   ROLE_LABELS,
 } from "../components/Layout.js";
+import { RoutineScheduleEditor } from "../components/RoutineScheduleEditor.js";
 import { apiClient } from "../lib/api-client.js";
 
 interface OrchestrationPageProps {
@@ -65,6 +69,11 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   const [categoryFilter, setCategoryFilter] = useState<RoutineCategoryFilter>("all");
   const [routineEnabled, setRoutineEnabled] = useState(true);
   const [creatingRoutine, setCreatingRoutine] = useState(false);
+
+  const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
+  const [editRoutineName, setEditRoutineName] = useState("");
+  const [editRoutineCron, setEditRoutineCron] = useState("");
+  const [editRoutineCategory, setEditRoutineCategory] = useState<RoutineCategoryFilter>("all");
 
   const loadAll = useCallback(async () => {
     try {
@@ -194,6 +203,44 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       onMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update routine.");
+    } finally {
+      setBusyRoutineId(null);
+    }
+  };
+
+  const handleStartEditRoutine = (routine: ScheduledRoutine) => {
+    setEditingRoutineId(routine.id);
+    setEditRoutineName(routine.name);
+    setEditRoutineCron(routine.cronExpression);
+    setEditRoutineCategory(routine.categoryFilter);
+    setError(null);
+  };
+
+  const handleCancelEditRoutine = () => {
+    setEditingRoutineId(null);
+    setEditRoutineName("");
+    setEditRoutineCron("");
+    setEditRoutineCategory("all");
+  };
+
+  const handleSaveEditRoutine = async (routineId: string) => {
+    if (!editRoutineName.trim() || !editRoutineCron.trim()) {
+      setError("Routine name and schedule expression are required.");
+      return;
+    }
+    setBusyRoutineId(routineId);
+    setError(null);
+    try {
+      await apiClient.updateRoutine(routineId, {
+        name: editRoutineName.trim(),
+        cronExpression: editRoutineCron.trim(),
+        categoryFilter: editRoutineCategory,
+      });
+      setEditingRoutineId(null);
+      await loadAll();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update scheduled routine.");
     } finally {
       setBusyRoutineId(null);
     }
@@ -540,87 +587,77 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         <form
           onSubmit={(e) => void handleCreateRoutine(e)}
           data-testid="create-routine-form"
-          className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-2xl border border-white/[0.06] bg-[#0B0C10] p-3.5"
+          className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#0B0C10] p-3.5"
         >
-          <div className="md:col-span-4">
-            <label
-              htmlFor="routine-name-input"
-              className="block text-[11px] font-mono text-zinc-400 mb-1"
-            >
-              Routine Name
-            </label>
-            <input
-              id="routine-name-input"
-              data-testid="routine-name-input"
-              type="text"
-              required
-              value={routineName}
-              onChange={(e) => setRoutineName(e.target.value)}
-              placeholder="Morning Fleet Sweep"
-              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
-            />
-          </div>
-
-          <div className="md:col-span-3">
-            <label
-              htmlFor="routine-cron-input"
-              className="block text-[11px] font-mono text-zinc-400 mb-1"
-            >
-              Cron or Interval (every:Nm)
-            </label>
-            <input
-              id="routine-cron-input"
-              data-testid="routine-cron-input"
-              type="text"
-              required
-              value={cronExpression}
-              onChange={(e) => setCronExpression(e.target.value)}
-              placeholder="0 9 * * * or every:15m"
-              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
-            />
-          </div>
-
-          <div className="md:col-span-3">
-            <label
-              htmlFor="routine-category-select"
-              className="block text-[11px] font-mono text-zinc-400 mb-1"
-            >
-              Category Filter
-            </label>
-            <select
-              id="routine-category-select"
-              data-testid="routine-category-select"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value as RoutineCategoryFilter)}
-              className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
-            >
-              <option value="all">All Categories</option>
-              <option value="maintainer">Maintainer Only</option>
-              <option value="collaborator">Collaborator Only</option>
-              <option value="contributor">Open Source Contributor Only</option>
-            </select>
-          </div>
-
-          <div className="md:col-span-2 flex items-center gap-2 h-10">
-            <label className="inline-flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-5">
+              <label
+                htmlFor="routine-name-input"
+                className="block text-[11px] font-mono text-zinc-400 mb-1"
+              >
+                Routine Name
+              </label>
               <input
-                type="checkbox"
-                data-testid="routine-enabled-checkbox"
-                checked={routineEnabled}
-                onChange={(e) => setRoutineEnabled(e.target.checked)}
+                id="routine-name-input"
+                data-testid="routine-name-input"
+                type="text"
+                required
+                value={routineName}
+                onChange={(e) => setRoutineName(e.target.value)}
+                placeholder="Morning Fleet Sweep"
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
               />
-              Enabled
-            </label>
-            <button
-              type="submit"
-              data-testid="create-routine-submit"
-              disabled={creatingRoutine}
-              className="ml-auto inline-flex items-center gap-1 rounded-full bg-[#9B8CFF] px-3.5 h-10 text-xs font-semibold text-[#090A0D] hover:bg-[#B2A6FF] transition-colors disabled:opacity-50"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add
-            </button>
+            </div>
+
+            <div className="md:col-span-4">
+              <label
+                htmlFor="routine-category-select"
+                className="block text-[11px] font-mono text-zinc-400 mb-1"
+              >
+                Category Filter
+              </label>
+              <select
+                id="routine-category-select"
+                data-testid="routine-category-select"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value as RoutineCategoryFilter)}
+                className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+              >
+                <option value="all">All Categories</option>
+                <option value="maintainer">Maintainer Only</option>
+                <option value="collaborator">Collaborator Only</option>
+                <option value="contributor">Open Source Contributor Only</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-3 flex items-center gap-2 h-10">
+              <label className="inline-flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="routine-enabled-checkbox"
+                  checked={routineEnabled}
+                  onChange={(e) => setRoutineEnabled(e.target.checked)}
+                />
+                Enabled
+              </label>
+              <button
+                type="submit"
+                data-testid="create-routine-submit"
+                disabled={creatingRoutine}
+                className="ml-auto inline-flex items-center gap-1.5 rounded-full bg-[#9B8CFF] px-4 h-10 text-xs font-semibold text-[#090A0D] hover:bg-[#B2A6FF] transition-colors disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Routine
+              </button>
+            </div>
           </div>
+
+          <RoutineScheduleEditor
+            value={cronExpression}
+            onChange={setCronExpression}
+            inputId="routine-cron-input"
+            inputTestId="routine-cron-input"
+          />
         </form>
 
         {routines.length === 0 ? (
@@ -631,69 +668,156 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
           <div className="space-y-2">
             {routines.map((routine) => {
               const isBusy = busyRoutineId === routine.id;
+              const isEditing = editingRoutineId === routine.id;
               return (
                 <div
                   key={routine.id}
                   data-testid={`routine-row-${routine.name}`}
-                  className="rounded-2xl border border-white/[0.06] bg-[#0B0C10]/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  className="rounded-2xl border border-white/[0.06] bg-[#0B0C10]/90 px-4 py-3 space-y-3 text-xs"
                 >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-white">{routine.name}</span>
-                      <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-[#CFC7FF]">
-                        {routine.cronExpression}
-                      </span>
-                      <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-zinc-300">
-                        filter: {routine.categoryFilter}
-                      </span>
-                      <span
-                        className={`rounded-full border px-2.5 py-0.5 font-mono ${
-                          routine.enabled
-                            ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200"
-                            : "border-white/10 bg-white/[0.04] text-zinc-400"
-                        }`}
-                      >
-                        {routine.enabled ? "Active" : "Paused"}
-                      </span>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-white">{routine.name}</span>
+                        <span className="text-zinc-200 font-medium">
+                          {describeCronExpression(routine.cronExpression)}
+                        </span>
+                        <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-[#CFC7FF]">
+                          {routine.cronExpression}
+                        </span>
+                        <span className="rounded-full border border-white/10 bg-[#14161C] px-2.5 py-0.5 font-mono text-zinc-300">
+                          filter: {routine.categoryFilter}
+                        </span>
+                        <span
+                          className={`rounded-full border px-2.5 py-0.5 font-mono ${
+                            routine.enabled
+                              ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200"
+                              : "border-white/10 bg-white/[0.04] text-zinc-400"
+                          }`}
+                        >
+                          {routine.enabled ? "Active" : "Paused"}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-zinc-500">
+                        Last run: {formatTimestamp(routine.lastRunAt)} | Next run:{" "}
+                        {formatTimestamp(routine.nextRunAt)}
+                      </div>
                     </div>
-                    <div className="font-mono text-[11px] text-zinc-500">
-                      Last run: {formatTimestamp(routine.lastRunAt)} | Next run:{" "}
-                      {formatTimestamp(routine.nextRunAt)}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid={`run-routine-now-${routine.name}`}
+                        disabled={runningChecker}
+                        onClick={() => void handleRunChecker(routine.id)}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/20 disabled:opacity-50"
+                      >
+                        <Play className="h-3 w-3" />
+                        Run Now
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`edit-routine-${routine.name}`}
+                        disabled={isBusy}
+                        onClick={() =>
+                          isEditing ? handleCancelEditRoutine() : handleStartEditRoutine(routine)
+                        }
+                        className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-[#14161C] px-3 py-1 text-xs text-zinc-200 hover:bg-white/[0.06] disabled:opacity-50"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        {isEditing ? "Close" : "Edit"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`toggle-routine-${routine.name}`}
+                        disabled={isBusy}
+                        onClick={() => void handleToggleRoutine(routine)}
+                        className="rounded-full border border-white/12 bg-[#14161C] px-3 py-1 text-xs text-zinc-200 hover:bg-white/[0.06] disabled:opacity-50"
+                      >
+                        {routine.enabled ? "Disable" : "Enable"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`delete-routine-${routine.name}`}
+                        disabled={isBusy}
+                        onClick={() => void handleDeleteRoutine(routine.id)}
+                        aria-label={`Delete routine ${routine.name}`}
+                        className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-400/10 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Delete
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid={`run-routine-now-${routine.name}`}
-                      disabled={runningChecker}
-                      onClick={() => void handleRunChecker(routine.id)}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/20 disabled:opacity-50"
-                    >
-                      <Play className="h-3 w-3" />
-                      Run Now
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`toggle-routine-${routine.name}`}
-                      disabled={isBusy}
-                      onClick={() => void handleToggleRoutine(routine)}
-                      className="rounded-full border border-white/12 bg-[#14161C] px-3 py-1 text-xs text-zinc-200 hover:bg-white/[0.06] disabled:opacity-50"
-                    >
-                      {routine.enabled ? "Disable" : "Enable"}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`delete-routine-${routine.name}`}
-                      disabled={isBusy}
-                      onClick={() => void handleDeleteRoutine(routine.id)}
-                      aria-label={`Delete routine ${routine.name}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-400/10 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      Delete
-                    </button>
-                  </div>
+                  {isEditing && (
+                    <div className="pt-3 border-t border-white/[0.07] space-y-3">
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                        <div className="md:col-span-5">
+                          <label
+                            htmlFor={`edit-routine-name-${routine.id}`}
+                            className="block text-[11px] font-mono text-zinc-400 mb-1"
+                          >
+                            Routine Name
+                          </label>
+                          <input
+                            id={`edit-routine-name-${routine.id}`}
+                            type="text"
+                            value={editRoutineName}
+                            onChange={(e) => setEditRoutineName(e.target.value)}
+                            className="w-full h-9 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          />
+                        </div>
+                        <div className="md:col-span-4">
+                          <label
+                            htmlFor={`edit-routine-category-${routine.id}`}
+                            className="block text-[11px] font-mono text-zinc-400 mb-1"
+                          >
+                            Category Filter
+                          </label>
+                          <select
+                            id={`edit-routine-category-${routine.id}`}
+                            value={editRoutineCategory}
+                            onChange={(e) =>
+                              setEditRoutineCategory(e.target.value as RoutineCategoryFilter)
+                            }
+                            className="w-full h-9 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          >
+                            <option value="all">All Categories</option>
+                            <option value="maintainer">Maintainer Only</option>
+                            <option value="collaborator">Collaborator Only</option>
+                            <option value="contributor">Open Source Contributor Only</option>
+                          </select>
+                        </div>
+                        <div className="md:col-span-3 flex items-center justify-end gap-2 h-9">
+                          <button
+                            type="button"
+                            onClick={handleCancelEditRoutine}
+                            className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-[#14161C] px-3 h-9 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleSaveEditRoutine(routine.id)}
+                            className="inline-flex items-center gap-1 rounded-full bg-[#9B8CFF] px-3.5 h-9 text-xs font-semibold text-[#090A0D] hover:bg-[#B2A6FF] disabled:opacity-50"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            Save
+                          </button>
+                        </div>
+                      </div>
+
+                      <RoutineScheduleEditor
+                        compact
+                        value={editRoutineCron}
+                        onChange={setEditRoutineCron}
+                        inputId={`edit-routine-cron-${routine.id}`}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

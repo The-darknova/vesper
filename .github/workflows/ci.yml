@@ -25,7 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
 
       - name: Check repository hygiene
         shell: bash
@@ -63,7 +63,7 @@ jobs:
 
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
           HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-          CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
           echo "Changed files:"
           echo "$CHANGED"
 
@@ -196,7 +196,7 @@ jobs:
 
       - name: Cache Playwright Chromium browser
         id: pw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}

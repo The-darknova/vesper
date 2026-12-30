@@ -178,3 +178,158 @@ html,
     border-radius: 9999px;
   }
 }
+
+/* Kanban live agent motion (compositor-only transform/opacity, reduced-motion safe) */
+@keyframes vesper-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes vesper-card-promote {
+  0% {
+    box-shadow: 0 0 0 0 rgba(155, 140, 255, 0.55);
+  }
+  60% {
+    box-shadow: 0 0 0 6px rgba(155, 140, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(155, 140, 255, 0);
+  }
+}
+
+@keyframes vesper-shimmer-bar {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+@keyframes vesper-beam-sweep {
+  0% {
+    transform: translateX(-130%) skewX(-18deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.45;
+  }
+  75% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateX(250%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes vesper-radar-ping {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.75;
+  }
+  80%,
+  100% {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}
+
+@keyframes vesper-eq-bar {
+  0% {
+    transform: scaleY(0.32);
+  }
+  100% {
+    transform: scaleY(1);
+  }
+}
+
+.vesper-card-enter {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: vesper-card-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+.vesper-card-promoted {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: vesper-card-promote 950ms ease-out 1;
+  }
+}
+
+.vesper-shimmer-beam {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: vesper-shimmer-bar 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+}
+
+.vesper-working-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.vesper-working-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(155, 140, 255, 0.14), transparent);
+  pointer-events: none;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vesper-working-sheen::after {
+    animation: vesper-beam-sweep 3.4s ease-in-out infinite;
+  }
+}
+
+.vesper-radar-ring {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vesper-radar-ring {
+    animation: vesper-radar-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+}
+
+.vesper-eq-bar-1,
+.vesper-eq-bar-2,
+.vesper-eq-bar-3 {
+  transform-origin: bottom;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vesper-eq-bar-1 {
+    animation: vesper-eq-bar 0.9s ease-in-out 0ms infinite alternate;
+  }
+  .vesper-eq-bar-2 {
+    animation: vesper-eq-bar 0.9s ease-in-out 160ms infinite alternate;
+  }
+  .vesper-eq-bar-3 {
+    animation: vesper-eq-bar 0.9s ease-in-out 320ms infinite alternate;
+  }
+}
+
+/* Explicit WCAG 2.2.2 user pause override */
+.kanban-motion-paused .vesper-card-enter,
+.kanban-motion-paused .vesper-card-promoted,
+.kanban-motion-paused .vesper-shimmer-beam,
+.kanban-motion-paused .vesper-radar-ring,
+.kanban-motion-paused .vesper-eq-bar-1,
+.kanban-motion-paused .vesper-eq-bar-2,
+.kanban-motion-paused .vesper-eq-bar-3,
+.kanban-motion-paused .animate-pulse {
+  animation: none;
+}
+
+.kanban-motion-paused .vesper-working-sheen::after,
+.kanban-motion-paused .vesper-radar-ring {
+  display: none;
+}

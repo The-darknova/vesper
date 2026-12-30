@@ -123,7 +123,12 @@ export function App() {
           <OrchestrationPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
         )}
         {route === "/kanban" && (
-          <KanbanPage refreshSignal={refreshSignal} onMutated={triggerGlobalRefresh} />
+          <KanbanPage
+            refreshSignal={refreshSignal}
+            onMutated={triggerGlobalRefresh}
+            bots={overview?.bots ?? []}
+            recentEvents={overview?.recentEvents ?? []}
+          />
         )}
       </Layout>
     </ErrorBoundary>

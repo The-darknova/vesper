@@ -8,6 +8,7 @@ import {
   KanbanSquare,
   MessageSquare,
   MessageSquarePlus,
+  Pause,
   Pencil,
   Play,
   RefreshCw,
@@ -18,8 +19,16 @@ import {
   XCircle,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import type { KanbanTask, RepoCategory, Repository, TaskStatus } from "../../shared/types.js";
+import type {
+  ActivityEvent,
+  AgentBot,
+  KanbanTask,
+  RepoCategory,
+  Repository,
+  TaskStatus,
+} from "../../shared/types.js";
 import {
+  BotAvatar,
   CategoryBadge,
   formatDurationMs,
   formatTimestamp,
@@ -27,10 +36,30 @@ import {
   TaskStatusBadge,
 } from "../components/Layout.js";
 import { apiClient } from "../lib/api-client.js";
+import {
+  detectMovedTaskIds,
+  isTaskActiveStatus,
+  resolveTaskLiveTelemetry,
+} from "../lib/kanban-live.js";
 
 interface KanbanPageProps {
   refreshSignal: number;
   onMutated: () => void;
+  bots?: AgentBot[];
+  recentEvents?: ActivityEvent[];
+}
+
+function LiveEqualizer({ className = "text-[#CFC7FF]" }: { className?: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`inline-flex items-end gap-[2px] h-3 shrink-0 ${className}`}
+    >
+      <span className="vesper-eq-bar-1 w-[2px] h-3 rounded-full bg-current" />
+      <span className="vesper-eq-bar-2 w-[2px] h-3 rounded-full bg-current" />
+      <span className="vesper-eq-bar-3 w-[2px] h-3 rounded-full bg-current" />
+    </span>
+  );
 }
 
 interface KanbanColumnDef {
@@ -88,13 +117,21 @@ function cardAccentBarClass(task: KanbanTask): string {
   return "bg-sky-400";
 }
 
-export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
+export function KanbanPage({
+  refreshSignal,
+  onMutated,
+  bots = [],
+  recentEvents = [],
+}: KanbanPageProps) {
   const [tasks, setTasks] = useState<KanbanTask[]>([]);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [filterRepoId, setFilterRepoId] = useState<string>("");
   const [filterCategory, setFilterCategory] = useState<"" | RepoCategory>("");
   const [viewMode, setViewMode] = useState<"kanban" | "table">("kanban");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [motionPaused, setMotionPaused] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [recentlyMovedIds, setRecentlyMovedIds] = useState<Set<string>>(() => new Set());
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -112,6 +149,54 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
+  const prevStatusesRef = useRef<Map<string, TaskStatus>>(new Map());
+  const moveClearTimerRef = useRef<number | null>(null);
+
+  const runningBots = bots.filter((bot) => bot.status === "running");
+  const activeTasks = tasks.filter((task) => isTaskActiveStatus(task.status));
+  const waitingTasksCount = tasks.filter((task) => task.status === "waiting_for_approval").length;
+  const hasLiveWork = runningBots.length > 0 || activeTasks.length > 0;
+
+  useEffect(() => {
+    if (!hasLiveWork) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveWork]);
+
+  useEffect(() => {
+    const moved = detectMovedTaskIds(prevStatusesRef.current, tasks);
+    const nextMap = new Map<string, TaskStatus>();
+    for (const task of tasks) {
+      nextMap.set(task.id, task.status);
+    }
+    prevStatusesRef.current = nextMap;
+
+    if (moved.length > 0) {
+      setRecentlyMovedIds((prev) => {
+        const merged = new Set(prev);
+        for (const id of moved) merged.add(id);
+        return merged;
+      });
+      if (moveClearTimerRef.current !== null) {
+        window.clearTimeout(moveClearTimerRef.current);
+      }
+      moveClearTimerRef.current = window.setTimeout(() => {
+        setRecentlyMovedIds(new Set());
+        moveClearTimerRef.current = null;
+      }, 1200);
+    }
+  }, [tasks]);
+
+  useEffect(() => {
+    return () => {
+      if (moveClearTimerRef.current !== null) {
+        window.clearTimeout(moveClearTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadBoard = useCallback(async () => {
     try {
@@ -295,7 +380,10 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
   };
 
   return (
-    <div data-testid="kanban-page" className="space-y-5">
+    <div
+      data-testid="kanban-page"
+      className={`space-y-5${motionPaused ? " kanban-motion-paused" : ""}`}
+    >
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
@@ -390,10 +478,110 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
             </select>
           </div>
 
+          <button
+            type="button"
+            data-testid="kanban-motion-toggle"
+            onClick={() => setMotionPaused((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0B0C10] px-2.5 py-1 text-[11px] font-mono text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
+          >
+            {motionPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+            {motionPaused ? "Resume Motion" : "Pause Motion"}
+          </button>
+
           <span className="rounded-full border border-white/[0.08] bg-[#0B0C10] px-2.5 py-1 text-[11px] font-mono text-zinc-400 tabular-nums">
             {tasks.length} tasks
           </span>
         </div>
+      </div>
+
+      {/* Live Agent Mission Control Strip */}
+      <div
+        data-testid="kanban-live-strip"
+        className={`rounded-2xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs transition-colors ${
+          hasLiveWork
+            ? "border-[#9B8CFF]/35 bg-[#9B8CFF]/[0.08] shadow-[0_0_24px_rgba(155,140,255,0.08)]"
+            : "border-white/[0.07] bg-[#111216]"
+        }`}
+      >
+        {hasLiveWork ? (
+          <>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="relative inline-flex h-2.5 w-2.5 shrink-0">
+                <span className="vesper-radar-ring absolute inset-0 rounded-full bg-[#9B8CFF]" />
+                <span className="relative h-2.5 w-2.5 rounded-full bg-[#9B8CFF]" />
+              </span>
+              <LiveEqualizer />
+              <span className="font-semibold text-[#EFECE8] whitespace-nowrap">
+                {runningBots.length > 0
+                  ? `${runningBots.length} agent${runningBots.length === 1 ? "" : "s"} working`
+                  : `${activeTasks.length} active task${activeTasks.length === 1 ? "" : "s"}`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {runningBots.map((bot) => {
+                const matchedTask = bot.currentTaskId
+                  ? tasks.find((t) => t.id === bot.currentTaskId)
+                  : undefined;
+                if (matchedTask) {
+                  return (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      onClick={() => setSelectedTaskId(matchedTask.id)}
+                      className="inline-flex items-center gap-2 rounded-full border border-[#9B8CFF]/35 bg-[#0B0C10]/90 px-2.5 py-1 text-[11px] text-zinc-100 hover:border-[#9B8CFF]/70 transition-colors"
+                    >
+                      <BotAvatar name={bot.name} status={bot.status} size="xs" />
+                      <span className="font-semibold">{bot.name}</span>
+                      <span className="text-zinc-400 max-w-[180px] truncate">
+                        {bot.currentActivity}
+                      </span>
+                    </button>
+                  );
+                }
+                return (
+                  <span
+                    key={bot.id}
+                    className="inline-flex items-center gap-2 rounded-full border border-[#9B8CFF]/30 bg-[#0B0C10]/85 px-2.5 py-1 text-[11px] text-zinc-100"
+                  >
+                    <BotAvatar name={bot.name} status={bot.status} size="xs" />
+                    <span className="font-semibold">{bot.name}</span>
+                    <span className="text-zinc-400 max-w-[180px] truncate">
+                      {bot.currentActivity}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+              <div className="flex -space-x-1.5">
+                {bots.slice(0, 5).map((bot) => (
+                  <BotAvatar key={bot.id} name={bot.name} status={bot.status} size="xs" />
+                ))}
+              </div>
+              <span className="font-mono text-[11px] text-zinc-300">
+                {bots.length > 0 ? `${bots.length} agents ready` : "Fleet standby"}
+              </span>
+              {recentEvents[0] && (
+                <span className="text-[11px] font-mono text-zinc-500 truncate max-w-[360px]">
+                  Latest: {recentEvents[0].message}
+                </span>
+              )}
+            </div>
+            {waitingTasksCount > 0 && (
+              <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/35 bg-amber-400/10 px-2.5 py-1 text-[11px] font-mono text-amber-200">
+                <span className="relative inline-flex h-2 w-2">
+                  <span className="vesper-radar-ring absolute inset-0 rounded-full bg-amber-400" />
+                  <span className="relative h-2 w-2 rounded-full bg-amber-400" />
+                </span>
+                <span>{waitingTasksCount} awaiting review</span>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {error && (
@@ -412,18 +600,50 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 items-start">
           {KANBAN_COLUMNS.map((col) => {
             const colTasks = tasks.filter((t) => col.statuses.includes(t.status));
+            const isExecutingActive = col.id === "executing" && colTasks.length > 0;
+            const isWaitingActive = col.id === "waiting" && colTasks.length > 0;
             return (
               <section
                 key={col.id}
                 data-testid={`kanban-col-${col.id}`}
-                className="rounded-2xl bento-card p-3 flex flex-col gap-3 min-h-[420px]"
+                className={`relative overflow-hidden rounded-2xl bento-card p-3 flex flex-col gap-3 min-h-[420px] transition-all ${
+                  isExecutingActive
+                    ? "border-[#9B8CFF]/35 shadow-[0_0_28px_rgba(155,140,255,0.09)]"
+                    : isWaitingActive
+                      ? "border-amber-400/25"
+                      : ""
+                }`}
               >
+                {isExecutingActive && (
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-[#9B8CFF]/20"
+                  >
+                    <div className="vesper-shimmer-beam h-full w-1/3 rounded-full bg-gradient-to-r from-transparent via-[#C4B5FD] to-transparent" />
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between gap-2 px-1">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className={`h-2 w-2 rounded-full shrink-0 ${col.dotClass}`} />
+                    <span className="relative inline-flex h-2 w-2 shrink-0">
+                      {(isExecutingActive || isWaitingActive) && (
+                        <span
+                          className={`vesper-radar-ring absolute inset-0 rounded-full ${
+                            isExecutingActive ? "bg-[#9B8CFF]" : "bg-amber-400"
+                          }`}
+                        />
+                      )}
+                      <span className={`relative h-2 w-2 rounded-full ${col.dotClass}`} />
+                    </span>
                     <h2 className="text-xs font-semibold tracking-tight text-zinc-100 truncate">
                       {col.title}
                     </h2>
+                    {isExecutingActive && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/40 bg-[#9B8CFF]/15 px-1.5 py-0.5 text-[9px] font-mono font-semibold text-[#E5E0FF]">
+                        <LiveEqualizer className="h-2.5 text-[#CFC7FF]" />
+                        LIVE
+                      </span>
+                    )}
                   </div>
                   <span className="rounded-full border border-white/[0.08] bg-[#0B0C10] px-2 py-0.5 text-[10px] font-mono text-zinc-400 tabular-nums">
                     {colTasks.length}
@@ -440,6 +660,9 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                     {colTasks.map((task) => {
                       const repo = repoById.get(task.repoId);
                       const repoSlug = repo ? `${repo.owner}/${repo.name}` : task.repoId;
+                      const telemetry = resolveTaskLiveTelemetry(task, bots, recentEvents, nowMs);
+                      const isPromoted = recentlyMovedIds.has(task.id);
+                      const isAuditStep = task.status === "auditing";
                       return (
                         <button
                           key={task.id}
@@ -450,22 +673,89 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                             setReplanComment("");
                             setRejectReason("");
                           }}
-                          className="w-full text-left rounded-2xl border border-white/[0.07] bg-[#161820] p-3.5 space-y-2.5 hover:border-[#9B8CFF]/50 hover:bg-[#1B1E28] transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+                          className={`vesper-card-enter w-full text-left rounded-2xl border p-3.5 space-y-2.5 hover:-translate-y-0.5 active:translate-y-0 transition-all duration-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                            telemetry.isWorking
+                              ? "vesper-working-sheen border-[#9B8CFF]/45 bg-[#191B26] hover:border-[#B2A6FF]"
+                              : "border-white/[0.07] bg-[#161820] hover:border-[#9B8CFF]/50 hover:bg-[#1B1E28]"
+                          }${isPromoted ? " vesper-card-promoted" : ""}`}
                         >
-                          {/* Signature top-left glowing accent bar (Image 4) */}
+                          {telemetry.isWorking && (
+                            <div
+                              aria-hidden="true"
+                              className="h-1 w-full overflow-hidden rounded-full bg-[#9B8CFF]/15"
+                            >
+                              <div className="vesper-shimmer-beam h-full w-1/3 rounded-full bg-gradient-to-r from-transparent via-[#B8ACFF] to-transparent" />
+                            </div>
+                          )}
+
+                          {/* Signature top-left glowing accent bar */}
                           <div className="flex items-center justify-between gap-2">
                             <span
                               className={`h-1 w-8 rounded-full ${cardAccentBarClass(task)}`}
                               aria-hidden="true"
                             />
-                            <span className="rounded-full border border-white/10 bg-[#0B0C10] px-2 py-0.5 text-[10px] font-mono text-zinc-300">
-                              Rev {task.revision}
-                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {task.status === "waiting_for_approval" && (
+                                <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-[9px] font-mono uppercase text-amber-200">
+                                  Needs Review
+                                </span>
+                              )}
+                              <span className="rounded-full border border-white/10 bg-[#0B0C10] px-2 py-0.5 text-[10px] font-mono text-zinc-300">
+                                Rev {task.revision}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="text-xs font-semibold text-white leading-snug">
                             {task.title}
                           </div>
+
+                          {telemetry.isWorking && (
+                            <div className="rounded-xl border border-[#9B8CFF]/25 bg-[#0D0F16]/90 p-2 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {telemetry.bot && (
+                                    <BotAvatar
+                                      name={telemetry.bot.name}
+                                      status={telemetry.bot.status}
+                                      size="xs"
+                                    />
+                                  )}
+                                  <LiveEqualizer />
+                                  <span className="text-[10px] font-mono font-semibold text-[#E5E0FF] truncate">
+                                    {telemetry.phaseLabel}
+                                  </span>
+                                </div>
+                                <span className="text-[10px] font-mono text-zinc-400 tabular-nums shrink-0">
+                                  {formatDurationMs(telemetry.elapsedMs)}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-zinc-400 truncate">
+                                {telemetry.activityText}
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[9px] font-mono">
+                                <span
+                                  className={`rounded-full px-1.5 py-0.5 ${
+                                    isAuditStep
+                                      ? "bg-emerald-400/15 text-emerald-200"
+                                      : "bg-[#9B8CFF]/25 text-[#ECE8FF]"
+                                  }`}
+                                >
+                                  Worker
+                                </span>
+                                <span className="text-zinc-600">-&gt;</span>
+                                <span
+                                  className={`rounded-full px-1.5 py-0.5 ${
+                                    isAuditStep
+                                      ? "bg-[#9B8CFF]/25 text-[#ECE8FF]"
+                                      : "bg-white/[0.05] text-zinc-500"
+                                  }`}
+                                >
+                                  Audit
+                                </span>
+                              </div>
+                            </div>
+                          )}
 
                           <div className="text-[11px] font-mono text-zinc-400 truncate">
                             {repoSlug} ({task.sourceRef})
@@ -547,6 +837,7 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                     {colTasks.map((task) => {
                       const repo = repoById.get(task.repoId);
                       const repoSlug = repo ? `${repo.owner}/${repo.name}` : task.repoId;
+                      const telemetry = resolveTaskLiveTelemetry(task, bots, recentEvents, nowMs);
                       return (
                         <button
                           key={task.id}
@@ -556,7 +847,11 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                             setReplanComment("");
                             setRejectReason("");
                           }}
-                          className="w-full rounded-2xl border border-white/[0.06] bg-[#15171F] hover:bg-[#1B1E28] hover:border-[#9B8CFF]/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left transition-all"
+                          className={`vesper-card-enter w-full rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left transition-all ${
+                            telemetry.isWorking
+                              ? "vesper-working-sheen border-[#9B8CFF]/40 bg-[#191B26] hover:border-[#B2A6FF]"
+                              : "border-white/[0.06] bg-[#15171F] hover:bg-[#1B1E28] hover:border-[#9B8CFF]/45"
+                          }`}
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             <span
@@ -573,6 +868,12 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
+                            {telemetry.isWorking && (
+                              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/15 px-2.5 py-0.5 text-[10px] font-mono text-[#E5E0FF] tabular-nums">
+                                <LiveEqualizer className="h-2.5 text-[#CFC7FF]" />
+                                {telemetry.phaseLabel} ({formatDurationMs(telemetry.elapsedMs)})
+                              </span>
+                            )}
                             <span className="inline-flex items-center gap-1 text-[11px] font-mono text-zinc-400">
                               <MessageSquare className="h-3 w-3" />
                               {task.comments.length}
@@ -976,23 +1277,41 @@ export function KanbanPage({ refreshSignal, onMutated }: KanbanPageProps) {
 
             {/* Sticky Cancel Footer when Executing */}
             {(selectedTask.status === "approved_dispatched" ||
-              selectedTask.status === "auditing") && (
-              <div className="sticky bottom-0 border-t border-white/[0.08] bg-[#0D0E13]/95 backdrop-blur-lg px-6 py-4 flex items-center justify-between gap-3">
-                <span className="text-xs font-mono text-[#CFC7FF]">
-                  Task is currently {selectedTask.status.replaceAll("_", " ")}...
-                </span>
-                <button
-                  type="button"
-                  data-testid="cancel-task-btn"
-                  disabled={actionBusy}
-                  onClick={() => void handleCancelExecution(selectedTask.id)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
-                >
-                  <XCircle className="h-4 w-4" />
-                  {busyAction === "cancel" ? "Cancelling..." : "Cancel Execution"}
-                </button>
-              </div>
-            )}
+              selectedTask.status === "auditing") &&
+              (() => {
+                const live = resolveTaskLiveTelemetry(selectedTask, bots, recentEvents, nowMs);
+                return (
+                  <div className="sticky bottom-0 border-t border-white/[0.08] bg-[#0D0E13]/95 backdrop-blur-lg px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <LiveEqualizer />
+                      <div className="min-w-0">
+                        <div className="text-xs font-mono font-semibold text-[#E5E0FF] flex items-center gap-2">
+                          <span>
+                            {live.bot ? `${live.bot.name}: ` : ""}
+                            {live.phaseLabel}
+                          </span>
+                          <span className="text-zinc-400 tabular-nums">
+                            {formatDurationMs(live.elapsedMs)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-400 truncate max-w-[340px]">
+                          {live.activityText}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="cancel-task-btn"
+                      disabled={actionBusy}
+                      onClick={() => void handleCancelExecution(selectedTask.id)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
+                    >
+                      <XCircle className="h-4 w-4" />
+                      {busyAction === "cancel" ? "Cancelling..." : "Cancel Execution"}
+                    </button>
+                  </div>
+                );
+              })()}
 
             {/* Sticky HITL Decision Footer */}
             {(selectedTask.status === "queued_for_approval" ||

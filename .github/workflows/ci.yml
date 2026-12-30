@@ -1,0 +1,258 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Hygiene & Change Classification
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      e2e: ${{ steps.classify.outputs.e2e }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Check repository hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Ensure no environment secrets or local SQLite DB files are tracked.
+          if tracked_bad="$(git ls-files | grep -E '(^|/)\.env($|\.)|\.db(-wal|-shm)?$' | grep -vE '(^|/)\.env\.example$' || true)"; [ -n "$tracked_bad" ]; then
+            echo "::error::Forbidden tracked secret or database files detected:"
+            echo "$tracked_bad"
+            exit 1
+          fi
+
+          # Enforce zero em-dashes (U+2014) in source, tests, scripts, docs, and GitHub config.
+          EM_DASH="$(printf '\xe2\x80\x94')"
+          if em_hits="$(git grep -n "$EM_DASH" -- src/ tests/ scripts/ docs/ .github/ README.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md package.json || true)"; [ -n "$em_hits" ]; then
+            echo "::error::Em-dash characters found (use '-' or ':' instead):"
+            echo "$em_hits"
+            exit 1
+          fi
+
+          # Validate all YAML files under .github/.
+          ruby -ryaml -e 'Dir.glob(".github/**/*.{yml,yaml}").sort.each { |f| YAML.load_file(f); puts "YAML OK: #{f}" }'
+
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "e2e=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          CODE_MATCH='^(src/|tests/|scripts/|public/|index\.html$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|tsconfig\.json$|vite\.config\.ts$|vitest\.config\.ts$|playwright\.config\.ts$|biome\.json$|Makefile$|\.github/)'
+          E2E_MATCH='^(src/|tests/e2e/|tests/fixtures/|public/|index\.html$|package\.json$|pnpm-lock\.yaml$|tsconfig\.json$|vite\.config\.ts$|playwright\.config\.ts$|\.github/workflows/ci\.yml$|\.github/actions/)'
+
+          if echo "$CHANGED" | grep -Eq "$CODE_MATCH"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if echo "$CHANGED" | grep -Eq "$E2E_MATCH"; then
+            echo "e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Vesper toolchain
+        uses: ./.github/actions/setup-vesper
+        with:
+          node-version: "22"
+
+      - name: Run Biome check
+        run: pnpm exec biome check --reporter=github .
+
+      - name: Run TypeScript typecheck
+        run: pnpm exec tsc --noEmit
+
+  build:
+    name: Build Client & Server
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Vesper toolchain
+        uses: ./.github/actions/setup-vesper
+        with:
+          node-version: "22"
+
+      - name: Build production bundles
+        run: pnpm build
+
+      - name: Verify artifacts and report bundle sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f dist/client/index.html
+          test -f dist/server/index.js
+          {
+            echo "### Production Bundle Sizes"
+            echo ""
+            echo "| Artifact | Size |"
+            echo "| :--- | ---: |"
+            for f in dist/client/index.html dist/client/assets/* dist/server/index.js; do
+              size="$(du -h "$f" | cut -f1)"
+              echo "| \`$f\` | $size |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vesper-dist
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  test:
+    name: Unit & Integration Tests (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Vesper toolchain
+        uses: ./.github/actions/setup-vesper
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run Vitest suites
+        run: pnpm test
+
+  e2e:
+    name: Playwright E2E (Chromium)
+    runs-on: ubuntu-latest
+    needs: [changes, build]
+    if: needs.changes.outputs.e2e == 'true'
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Vesper toolchain
+        uses: ./.github/actions/setup-vesper
+        with:
+          node-version: "22"
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vesper-dist
+          path: dist
+
+      - name: Resolve Playwright version
+        id: pw-ver
+        shell: bash
+        run: echo "version=$(node -p 'require("./node_modules/@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}
+
+      - name: Install Playwright Chromium and deps (cache miss)
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Playwright OS deps (cache hit)
+        if: steps.pw-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
+
+      - name: Run Playwright E2E suite
+        env:
+          CI: "true"
+          VESPER_E2E_SKIP_BUILD: "1"
+        run: make test-e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs: [changes, lint, build, test, e2e]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs passed or were cleanly skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_result() {
+            local name="$1"
+            local result="$2"
+            local allow_skip="$3"
+            echo "$name: $result"
+            if [ "$result" = "success" ]; then
+              return 0
+            fi
+            if [ "$allow_skip" = "true" ] && [ "$result" = "skipped" ]; then
+              return 0
+            fi
+            echo "::error::Required job '$name' ended with status '$result'"
+            exit 1
+          }
+
+          check_result "changes" "${{ needs.changes.result }}" "false"
+          check_result "lint" "${{ needs.lint.result }}" "true"
+          check_result "build" "${{ needs.build.result }}" "true"
+          check_result "test" "${{ needs.test.result }}" "true"
+          check_result "e2e" "${{ needs.e2e.result }}" "true"

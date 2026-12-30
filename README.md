@@ -5,6 +5,12 @@
 <h1 align="center">Vesper</h1>
 
 <p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-9B8CFF.svg" alt="MIT License" /></a>
+  <a href="https://github.com/The-darknova/vesper/actions/workflows/ci.yml"><img src="https://github.com/The-darknova/vesper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/node-%3E%3D22.13.0-34D399.svg" alt="Node.js 22.13+" />
+</p>
+
+<p align="center">
   Local, self-hosted multi-agent repository orchestration service and human-in-the-loop Kanban dashboard bridging local agent CLIs, <code>git</code>, and GitHub (<code>gh</code>) across Maintainer, Collaborator, and Open Source Contributor workflows.
 </p>
 
@@ -195,6 +201,22 @@ Requires `rsvg-convert` and ImageMagick (`magick`).
 
 ## Documentation
 
+- [CONTRIBUTING.md](./CONTRIBUTING.md) - Setup, attribution guidelines, commit format, and PR checklist
+- [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) - Community behavior standards and enforcement
+- [SECURITY.md](./SECURITY.md) - Vulnerability reporting and local-first security model
+- [CHANGELOG.md](./CHANGELOG.md) - Release history and notable changes
 - [AGENTS.md](./AGENTS.md) - Repository conventions and engineering rules
 - [docs/ROADMAP.md](./docs/ROADMAP.md) - Planned milestones and roadmap
 - [docs/adr/0001-initial-architecture.md](./docs/adr/0001-initial-architecture.md) - Initial architecture decision record
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and our [Code of Conduct](./CODE_OF_CONDUCT.md) before opening an issue or pull request.
+
+## Security
+
+Please report security vulnerabilities privately as described in [SECURITY.md](./SECURITY.md). Do not open public issues for security bugs.
+
+## License
+
+Vesper is released under the [MIT License](./LICENSE). Copyright (c) 2026 Komlan Daniel ADJIWANOU.

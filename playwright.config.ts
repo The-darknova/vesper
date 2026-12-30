@@ -32,12 +32,14 @@ function resolveChromiumExecutable(): string | undefined {
 }
 
 const executablePath = resolveChromiumExecutable();
+const skipBuild = process.env.VESPER_E2E_SKIP_BUILD === "1";
 
 export default defineConfig({
   testDir: "./tests/e2e",
   fullyParallel: false,
   workers: 1,
-  retries: 0,
+  retries: process.env.CI ? 1 : 0,
+  reporter: process.env.CI ? [["github"], ["html", { open: "never" }]] : "list",
   timeout: 60_000,
   use: {
     baseURL: `http://127.0.0.1:${e2ePort}`,
@@ -55,7 +57,9 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `rm -rf "${e2eRootDir}" && mkdir -p "${e2eWorkspacesDir}" && pnpm vite build && pnpm exec tsx src/server/index.ts`,
+    command: skipBuild
+      ? `rm -rf "${e2eRootDir}" && mkdir -p "${e2eWorkspacesDir}" && pnpm exec tsx src/server/index.ts`
+      : `rm -rf "${e2eRootDir}" && mkdir -p "${e2eWorkspacesDir}" && pnpm vite build && pnpm exec tsx src/server/index.ts`,
     url: `http://127.0.0.1:${e2ePort}/api/health`,
     reuseExistingServer: false,
     timeout: 120_000,

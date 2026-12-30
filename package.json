@@ -14,9 +14,32 @@
     "test:e2e": "playwright test",
     "check": "pnpm lint && pnpm build && pnpm test"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "ai-agents",
+    "automation",
+    "github",
+    "kanban",
+    "hitl",
+    "orchestration",
+    "self-hosted",
+    "developer-tools",
+    "sqlite",
+    "hono",
+    "react"
+  ],
+  "author": "Komlan Daniel ADJIWANOU <dannybloodfallen@gmail.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/The-darknova/vesper#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/The-darknova/vesper.git"
+  },
+  "bugs": {
+    "url": "https://github.com/The-darknova/vesper/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "devEngines": {
     "packageManager": {
       "name": "pnpm",

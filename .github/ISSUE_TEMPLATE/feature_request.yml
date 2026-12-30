@@ -1,0 +1,50 @@
+name: Feature request
+description: Propose a new feature or enhancement for Vesper
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the workflow gap or problem you are trying to solve.
+      placeholder: What is difficult or missing today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature, behavior, or UX you envision.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Overview Dashboard
+        - Repository Fleet
+        - Orchestration & Cron Scheduler
+        - HITL Kanban Board
+        - Category Policy & Attribution Guards
+        - Adapters (git / gh / agent CLI)
+        - HTTP API / SSE Stream
+        - Documentation / Tooling
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered?
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am interested in helping implement this (after maintainer alignment on the approach).

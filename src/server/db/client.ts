@@ -23,6 +23,13 @@ export function openDatabase(dbPath?: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(resolvedDbPath);
+  if (resolvedDbPath !== ":memory:") {
+    try {
+      fs.chmodSync(resolvedDbPath, 0o600);
+    } catch {
+      // Best-effort permission tightening on non-POSIX or restricted filesystems.
+    }
+  }
   db.exec("PRAGMA busy_timeout = 5000;");
   if (resolvedDbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");

@@ -241,18 +241,17 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       }
       nextCron = body.cronExpression.trim();
       const willBeEnabled = body.enabled ?? existing.enabled;
-      if (willBeEnabled) {
-        try {
-          nextRunAt = computeNextRunAt(nextCron);
-        } catch (error) {
-          if (error instanceof CronScheduleError) {
-            return c.json({ error: error.message }, 400);
-          }
-          throw error;
+      let computedNext: string;
+      try {
+        // Validate satisfiability (e.g. reject Feb 31) even when disabling a routine.
+        computedNext = computeNextRunAt(nextCron);
+      } catch (error) {
+        if (error instanceof CronScheduleError) {
+          return c.json({ error: error.message }, 400);
         }
-      } else {
-        nextRunAt = null;
+        throw error;
       }
+      nextRunAt = willBeEnabled ? computedNext : null;
     } else if (body.enabled === true && !existing.nextRunAt) {
       try {
         nextRunAt = computeNextRunAt(existing.cronExpression);

@@ -14,8 +14,12 @@ import type {
   Repository,
   WorkerExecutionResult,
 } from "../../shared/types.js";
-import { validateBranchName } from "../../shared/validation.js";
-import { resolveRepoCheckoutPath, resolveReposDir } from "../config/repos-dir.js";
+import { parseRepoUrl, validateBranchName } from "../../shared/validation.js";
+import {
+  isManagedRepoPath,
+  resolveRepoCheckoutPath,
+  resolveReposDir,
+} from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { evaluateRiskGate } from "./gating.js";
 import { ExecutionJobRegistry } from "./jobs.js";
@@ -743,6 +747,7 @@ export class ExecutionPipeline {
               workspacePath,
               repo.defaultBranch,
               repo.category,
+              repo.url,
             ),
           );
         }
@@ -908,12 +913,14 @@ export class ExecutionPipeline {
           const cloneRes = await this.git.ensureClone(repo.url, workspacePath, repo.defaultBranch);
           clonedRepoPath = cloneRes.repoPath;
           artifacts.push(cloneRes.repoPath);
-          if (repo.localPath !== cloneRes.repoPath) {
-            this.repos.repos.update(repo.id, { localPath: cloneRes.repoPath });
+          const managedCheckout = isManagedRepoPath(this.workspacesRoot, cloneRes.repoPath);
+          if (repo.localPath !== cloneRes.repoPath || repo.managedCheckout !== managedCheckout) {
+            this.repos.repos.update(repo.id, { localPath: cloneRes.repoPath, managedCheckout });
             this.telemetry.emitStateChanged("repository", "updated", repo.id);
           }
           await this.git.fetch(cloneRes.repoPath);
 
+          let conflictHeadRef = prDetail?.headRefName ?? "";
           if (task.actionType === "open_pr") {
             const branchName = `vesper/task-${task.id.slice(0, 8)}`;
             const checkout = await this.git.checkoutBranch(cloneRes.repoPath, branchName, true);
@@ -930,6 +937,7 @@ export class ExecutionPipeline {
               prBranch,
             );
             if (prFetch.ok) {
+              conflictHeadRef = prFetch.branch;
               artifacts.push(`branch:${prFetch.branch}`);
             }
           }
@@ -938,7 +946,7 @@ export class ExecutionPipeline {
             const conflictRes = await this.git.detectMergeConflicts(
               cloneRes.repoPath,
               prDetail.baseRefName,
-              prDetail.headRefName,
+              conflictHeadRef,
             );
             if (conflictRes.hasConflicts) {
               hasMergeConflicts = true;
@@ -947,7 +955,11 @@ export class ExecutionPipeline {
           }
 
           if (shouldRunChecks && !isCodeMutating) {
-            const checkRes = await this.git.runWorkspaceChecks(cloneRes.repoPath);
+            const checkRes = await this.git.runWorkspaceChecks(
+              cloneRes.repoPath,
+              undefined,
+              signal,
+            );
             checksPassed = checkRes.passed;
             checkOutput = checkRes.output;
           }
@@ -1007,7 +1019,11 @@ export class ExecutionPipeline {
         // For code-mutating actions, run workspace checks AFTER the worker CLI finishes.
         if (shouldRunChecks && isCodeMutating && !gitError && !cliError && !signal?.aborted) {
           try {
-            const postCheckRes = await this.git.runWorkspaceChecks(clonedRepoPath);
+            const postCheckRes = await this.git.runWorkspaceChecks(
+              clonedRepoPath,
+              undefined,
+              signal,
+            );
             checksPassed = postCheckRes.passed;
             checkOutput = postCheckRes.output;
           } catch (error) {
@@ -1252,7 +1268,11 @@ export class ExecutionPipeline {
     workspacePath: string,
     defaultBranch: string,
     category: Repository["category"],
+    repoUrl: string,
   ): Promise<string | null> {
+    const parsedRepoUrl = parseRepoUrl(repoUrl);
+    const isLocalRepo = parsedRepoUrl.ok && parsedRepoUrl.value.isLocal;
+    const preferSsh = repoUrl.trim().startsWith("git@");
     const requirePositiveInt = (val: number | undefined, label: string): number => {
       if (typeof val !== "number" || !Number.isInteger(val) || val <= 0) {
         throw new Error(`Invalid or missing ${label} for draft payload '${payload.kind}'.`);
@@ -1335,33 +1355,21 @@ export class ExecutionPipeline {
         if (!baseBranchCheck.ok) {
           throw new Error(baseBranchCheck.error);
         }
-        const tryForkPush = async (): Promise<string | null> => {
+        const tryForkPush = async (branchToPush: string): Promise<string | null> => {
           if (
-            "ensureFork" in this.gh &&
             typeof this.gh.ensureFork === "function" &&
-            "pushBranchToRemote" in this.git &&
             typeof this.git.pushBranchToRemote === "function"
           ) {
-            const fork = await (
-              this.gh as {
-                ensureFork: (
-                  slug: string,
-                ) => Promise<{ forkOwner: string; forkSlug: string; cloneUrl: string } | null>;
-              }
-            ).ensureFork(repoSlug);
+            const fork = await this.gh.ensureFork(repoSlug, preferSsh);
             if (fork) {
-              const forkPush = await (
-                this.git as {
-                  pushBranchToRemote: (
-                    p: string,
-                    r: string,
-                    u: string,
-                    b: string,
-                  ) => Promise<{ pushed: boolean; message: string }>;
-                }
-              ).pushBranchToRemote(workspacePath, "fork", fork.cloneUrl, headBranchCheck.value);
+              const forkPush = await this.git.pushBranchToRemote(
+                workspacePath,
+                "fork",
+                fork.cloneUrl,
+                branchToPush,
+              );
               if (forkPush.pushed) {
-                return `${fork.forkOwner}:${headBranchCheck.value}`;
+                return `${fork.forkOwner}:${branchToPush}`;
               }
             }
           }
@@ -1369,16 +1377,35 @@ export class ExecutionPipeline {
         };
 
         let prHeadRef = headBranchCheck.value;
+        const commitMsg = payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`;
         if (category === "contributor") {
-          // For contributor repos, push to the user's fork first (never upstream origin).
-          const forkRef = await tryForkPush();
-          if (forkRef) {
+          if (!isLocalRepo) {
+            // For remote contributor repos, commit locally and push strictly to a personal fork.
+            if (typeof this.git.commitLocal === "function") {
+              const localRes = await this.git.commitLocal(
+                workspacePath,
+                headBranchCheck.value,
+                commitMsg,
+              );
+              if (
+                !localRes.committed &&
+                localRes.message !== "Working tree clean; no changes to commit."
+              ) {
+                throw new Error(localRes.message || "Failed to commit changes locally.");
+              }
+            }
+            const forkRef = await tryForkPush(headBranchCheck.value);
+            if (!forkRef) {
+              throw new Error(
+                "Contributor PR requires pushing to a personal fork; unable to create or push to fork. Refusing to push directly to upstream origin.",
+              );
+            }
             prHeadRef = forkRef;
           } else {
             const pushRes = await this.git.commitAndPush(
               workspacePath,
               headBranchCheck.value,
-              payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`,
+              commitMsg,
             );
             if (!pushRes.pushed) {
               throw new Error(pushRes.message || "Failed to push branch before opening PR.");
@@ -1388,10 +1415,10 @@ export class ExecutionPipeline {
           const pushRes = await this.git.commitAndPush(
             workspacePath,
             headBranchCheck.value,
-            payload.commitMessage ?? `feat: ${payload.title ?? "automated changes"}`,
+            commitMsg,
           );
           if (!pushRes.pushed) {
-            const forkRef = pushRes.commitSha ? await tryForkPush() : null;
+            const forkRef = pushRes.commitSha ? await tryForkPush(headBranchCheck.value) : null;
             if (forkRef) {
               prHeadRef = forkRef;
             } else {
@@ -1415,13 +1442,59 @@ export class ExecutionPipeline {
           if (!headBranchCheck.ok) {
             throw new Error(headBranchCheck.error);
           }
-          const pushRes = await this.git.commitAndPush(
-            workspacePath,
-            headBranchCheck.value,
-            payload.commitMessage ?? "chore: address PR review feedback",
-          );
-          if (!pushRes.pushed && pushRes.message !== "Working tree clean; no changes to commit.") {
-            throw new Error(pushRes.message || "Failed to push updated PR branch.");
+          const commitMsg = payload.commitMessage ?? "chore: address PR review feedback";
+          if (category === "contributor" && !isLocalRepo) {
+            if (typeof this.git.commitLocal === "function") {
+              const localRes = await this.git.commitLocal(
+                workspacePath,
+                headBranchCheck.value,
+                commitMsg,
+              );
+              if (
+                !localRes.committed &&
+                localRes.message !== "Working tree clean; no changes to commit."
+              ) {
+                throw new Error(localRes.message || "Failed to commit updated PR branch locally.");
+              }
+            }
+            if (
+              typeof this.gh.ensureFork !== "function" ||
+              typeof this.git.pushBranchToRemote !== "function"
+            ) {
+              throw new Error(
+                "Contributor PR update requires pushing to a personal fork; fork push is unavailable. Refusing to push directly to upstream origin.",
+              );
+            }
+            const fork = await this.gh.ensureFork(repoSlug, preferSsh);
+            if (!fork) {
+              throw new Error(
+                "Contributor PR update requires pushing to a personal fork; unable to resolve fork. Refusing to push directly to upstream origin.",
+              );
+            }
+            const forkPush = await this.git.pushBranchToRemote(
+              workspacePath,
+              "fork",
+              fork.cloneUrl,
+              headBranchCheck.value,
+            );
+            if (!forkPush.pushed) {
+              throw new Error(
+                forkPush.message ||
+                  "Failed to push updated PR branch to personal fork. Refusing to push directly to upstream origin.",
+              );
+            }
+          } else {
+            const pushRes = await this.git.commitAndPush(
+              workspacePath,
+              headBranchCheck.value,
+              commitMsg,
+            );
+            if (
+              !pushRes.pushed &&
+              pushRes.message !== "Working tree clean; no changes to commit."
+            ) {
+              throw new Error(pushRes.message || "Failed to push updated PR branch.");
+            }
           }
         }
         const res = await this.gh.commentPr(

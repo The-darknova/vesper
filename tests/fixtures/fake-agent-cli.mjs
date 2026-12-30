@@ -6,6 +6,10 @@ const model = process.env.VESPER_MODEL || "";
 const argv = process.argv.slice(2);
 
 function extractPrompt(args) {
+  const dashDashIdx = args.indexOf("--");
+  if (dashDashIdx !== -1 && args[dashDashIdx + 1] !== undefined) {
+    return args[dashDashIdx + 1];
+  }
   const pIndex = args.indexOf("-p");
   if (pIndex !== -1 && args[pIndex + 1] !== undefined) {
     return args[pIndex + 1];

@@ -133,6 +133,7 @@ Copy `.env.example` to `.env` (or `~/.config/vesper/env` for the user service). 
 | :----------------------------- | :----------------- | :------------------------------------------------------------------------------------------- |
 | `PORT`                         | `3001`             | HTTP port for the Hono API server                                                            |
 | `VESPER_HOST`                  | `127.0.0.1`        | Bind address (loopback recommended)                                                          |
+| `VESPER_ALLOWED_HOSTS`         | _(empty)_          | Comma-separated extra allowed `Host`/`Origin`/`Referer` hostnames for reverse proxy access   |
 | `VESPER_DB_PATH`               | `./data/vesper.db` | SQLite database path (supports `~/...`)                                                      |
 | `VESPER_REPOS_DIR`             | `./data/repos`     | Directory for managed repository clones (`VESPER_WORKSPACES_DIR` accepted as fallback alias) |
 | `VESPER_GH_BIN`                | `gh`               | Path or binary name for GitHub CLI                                                           |

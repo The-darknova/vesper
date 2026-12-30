@@ -87,8 +87,12 @@ export const apiClient = {
     return requestJson<OverviewResponse>("/api/overview", { signal });
   },
 
-  getDiagnostics(signal?: AbortSignal): Promise<DiagnosticsResponse> {
-    return requestJson<DiagnosticsResponse>("/api/diagnostics", { signal });
+  getDiagnostics(
+    signal?: AbortSignal,
+    options?: { refresh?: boolean },
+  ): Promise<DiagnosticsResponse> {
+    const qs = options?.refresh ? "?refresh=true" : "";
+    return requestJson<DiagnosticsResponse>(`/api/diagnostics${qs}`, { signal });
   },
 
   listRepos(signal?: AbortSignal): Promise<Repository[]> {

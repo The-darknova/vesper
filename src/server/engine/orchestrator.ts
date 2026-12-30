@@ -170,8 +170,10 @@ export class OrchestratorEngine {
 
     this.telemetry.emitStateChanged("task", "updated", taskId);
 
-    if (orchestratorBot) {
+    let claimedBot = false;
+    if (orchestratorBot && orchestratorBot.status !== "running") {
       this.repos.bots.setRunning(orchestratorBot.id, `Replanning task: ${existing.title}`, taskId);
+      claimedBot = true;
       this.telemetry.emitStateChanged("bot", "updated", orchestratorBot.id);
     }
 
@@ -322,7 +324,7 @@ export class OrchestratorEngine {
       this.telemetry.emitStateChanged("task", "updated", taskId);
       throw error;
     } finally {
-      if (orchestratorBot) {
+      if (orchestratorBot && claimedBot) {
         try {
           const current = this.repos.bots.getById(orchestratorBot.id);
           if (current && current.currentTaskId === taskId) {

@@ -265,6 +265,102 @@ export class NodeGitAdapter implements GitAdapter {
     };
   }
 
+  async commitLocal(
+    repoPath: string,
+    branchName: string,
+    message: string,
+  ): Promise<{ committed: boolean; commitSha: string | null; message: string }> {
+    const validated = validateBranchName(branchName);
+    if (!validated.ok) {
+      return {
+        committed: false,
+        commitSha: null,
+        message: validated.error,
+      };
+    }
+    const safeBranch = validated.value;
+
+    const currentRes = await this.runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoPath);
+    const currentBranch = currentRes.stdout.trim();
+    if (currentBranch !== safeBranch) {
+      const checkout = await this.checkoutBranch(repoPath, safeBranch, true);
+      if (!checkout.ok) {
+        return {
+          committed: false,
+          commitSha: null,
+          message: `Failed to checkout branch ${safeBranch}: ${checkout.stderr.trim()}`,
+        };
+      }
+    }
+
+    const statusRes = await this.runGit(["status", "--porcelain"], repoPath);
+    if (statusRes.exitCode !== 0) {
+      return {
+        committed: false,
+        commitSha: null,
+        message: `git status failed: ${statusRes.stderr.trim()}`,
+      };
+    }
+
+    if (statusRes.stdout.trim().length === 0) {
+      const headRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
+      const sha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+      return {
+        committed: false,
+        commitSha: sha,
+        message: "Working tree clean; no changes to commit.",
+      };
+    }
+
+    const addRes = await this.runGit(["add", "-A"], repoPath);
+    if (addRes.exitCode !== 0) {
+      return {
+        committed: false,
+        commitSha: null,
+        message: `git add failed: ${addRes.stderr.trim()}`,
+      };
+    }
+
+    const identityArgs: string[] = [];
+    const envAuthorName = process.env.VESPER_GIT_AUTHOR_NAME?.trim();
+    const envAuthorEmail = process.env.VESPER_GIT_AUTHOR_EMAIL?.trim();
+
+    if (envAuthorName) {
+      identityArgs.push("-c", `user.name=${envAuthorName}`);
+    } else {
+      const nameRes = await this.runGit(["config", "--get", "user.name"], repoPath);
+      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
+        identityArgs.push("-c", "user.name=Vesper");
+      }
+    }
+
+    if (envAuthorEmail) {
+      identityArgs.push("-c", `user.email=${envAuthorEmail}`);
+    } else {
+      const emailRes = await this.runGit(["config", "--get", "user.email"], repoPath);
+      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
+        identityArgs.push("-c", "user.email=vesper@local");
+      }
+    }
+
+    const commitRes = await this.runGit([...identityArgs, "commit", "-m", message], repoPath);
+    if (commitRes.exitCode !== 0) {
+      return {
+        committed: false,
+        commitSha: null,
+        message: `git commit failed: ${commitRes.stderr.trim() || commitRes.stdout.trim()}`,
+      };
+    }
+
+    const shaRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
+    const commitSha = shaRes.exitCode === 0 ? shaRes.stdout.trim() : null;
+    return {
+      committed: true,
+      commitSha,
+      message: `Committed ${commitSha ?? ""} on ${safeBranch}.`,
+    };
+  }
+
   async commitAndPush(
     repoPath: string,
     branchName: string,
@@ -281,33 +377,18 @@ export class NodeGitAdapter implements GitAdapter {
     }
     const safeBranch = validated.value;
 
-    const currentRes = await this.runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoPath);
-    const currentBranch = currentRes.stdout.trim();
-    if (currentBranch !== safeBranch) {
-      const checkout = await this.checkoutBranch(repoPath, safeBranch, true);
-      if (!checkout.ok) {
+    const localRes = await this.commitLocal(repoPath, safeBranch, message);
+    if (!localRes.committed) {
+      if (localRes.message !== "Working tree clean; no changes to commit.") {
         return {
           committed: false,
           pushed: false,
-          commitSha: null,
-          message: `Failed to checkout branch ${safeBranch}: ${checkout.stderr.trim()}`,
+          commitSha: localRes.commitSha,
+          message: localRes.message,
         };
       }
-    }
 
-    const statusRes = await this.runGit(["status", "--porcelain"], repoPath);
-    if (statusRes.exitCode !== 0) {
-      return {
-        committed: false,
-        pushed: false,
-        commitSha: null,
-        message: `git status failed: ${statusRes.stderr.trim()}`,
-      };
-    }
-
-    if (statusRes.stdout.trim().length === 0) {
-      const headRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
-      const sha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+      const sha = localRes.commitSha;
       if (sha) {
         // Check if local branch has unpushed commits (e.g. agent committed or retry after push failure).
         const remoteRefRes = await this.runGit(
@@ -355,51 +436,7 @@ export class NodeGitAdapter implements GitAdapter {
       };
     }
 
-    const addRes = await this.runGit(["add", "-A"], repoPath);
-    if (addRes.exitCode !== 0) {
-      return {
-        committed: false,
-        pushed: false,
-        commitSha: null,
-        message: `git add failed: ${addRes.stderr.trim()}`,
-      };
-    }
-
-    const identityArgs: string[] = [];
-    const envAuthorName = process.env.VESPER_GIT_AUTHOR_NAME?.trim();
-    const envAuthorEmail = process.env.VESPER_GIT_AUTHOR_EMAIL?.trim();
-
-    if (envAuthorName) {
-      identityArgs.push("-c", `user.name=${envAuthorName}`);
-    } else {
-      const nameRes = await this.runGit(["config", "--get", "user.name"], repoPath);
-      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
-        identityArgs.push("-c", "user.name=Vesper");
-      }
-    }
-
-    if (envAuthorEmail) {
-      identityArgs.push("-c", `user.email=${envAuthorEmail}`);
-    } else {
-      const emailRes = await this.runGit(["config", "--get", "user.email"], repoPath);
-      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
-        identityArgs.push("-c", "user.email=vesper@local");
-      }
-    }
-
-    const commitRes = await this.runGit([...identityArgs, "commit", "-m", message], repoPath);
-    if (commitRes.exitCode !== 0) {
-      return {
-        committed: false,
-        pushed: false,
-        commitSha: null,
-        message: `git commit failed: ${commitRes.stderr.trim() || commitRes.stdout.trim()}`,
-      };
-    }
-
-    const shaRes = await this.runGit(["rev-parse", "HEAD"], repoPath);
-    const commitSha = shaRes.exitCode === 0 ? shaRes.stdout.trim() : null;
-
+    const { commitSha } = localRes;
     const pushRes = await this.runGit(["push", "-u", "origin", safeBranch], repoPath);
     if (pushRes.exitCode !== 0) {
       return {
@@ -545,7 +582,11 @@ export class NodeGitAdapter implements GitAdapter {
       .filter((line) => line.length > 0);
   }
 
-  async runWorkspaceChecks(repoPath: string, commandTokens?: string[]): Promise<GitCheckResult> {
+  async runWorkspaceChecks(
+    repoPath: string,
+    commandTokens?: string[],
+    signal?: AbortSignal,
+  ): Promise<GitCheckResult> {
     let tokens = commandTokens && commandTokens.length > 0 ? commandTokens : undefined;
 
     if (!tokens) {
@@ -567,6 +608,7 @@ export class NodeGitAdapter implements GitAdapter {
     const res = await this.runner.runCommand(bin, args, {
       cwd: repoPath,
       timeoutMs: 60_000,
+      signal,
     });
 
     const combinedOutput = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");

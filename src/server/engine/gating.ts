@@ -73,6 +73,17 @@ export function evaluateRiskGate(
       `TARGET_MISMATCH: Draft PR target #${workerResult.draftPayload.prNumber} does not match task source ref #${expectedRefNum}.`,
     );
   }
+  if (
+    task.sourceType === "issue" &&
+    expectedRefNum !== null &&
+    workerResult.draftPayload?.issueNumber !== undefined &&
+    workerResult.draftPayload.issueNumber !== expectedRefNum
+  ) {
+    appendUniqueReason(
+      blockingReasons,
+      `TARGET_MISMATCH: Draft issue target #${workerResult.draftPayload.issueNumber} does not match task source ref #${expectedRefNum}.`,
+    );
+  }
 
   if (!auditorResult.passed || blockingReasons.length > 0) {
     return {

@@ -221,6 +221,10 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
       label: "Replanning",
       style: "border-[#9B8CFF]/40 bg-[#9B8CFF]/15 text-[#DAD3FF]",
     },
+    queued_for_execution: {
+      label: "Waiting for Execution",
+      style: "border-cyan-400/35 bg-cyan-400/12 text-cyan-200",
+    },
     approved_dispatched: {
       label: "Dispatched",
       style: "border-indigo-400/35 bg-indigo-400/15 text-indigo-200",

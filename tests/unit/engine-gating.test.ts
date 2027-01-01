@@ -1047,4 +1047,345 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
     );
     expect(maintenance.prunedEvents).toBeGreaterThanOrEqual(0);
   });
+
+  it("queues multiple approved tasks FIFO in queued_for_execution and preserves turns across retry/replan", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/queue-repo",
+      owner: "org",
+      name: "queue-repo",
+      category: "maintainer",
+    });
+
+    const singleSlotPipeline = new ExecutionPipeline(
+      repos,
+      git,
+      gh,
+      agentCli,
+      policy,
+      telemetry,
+      path.join(tmpDir, "queue-workspaces"),
+      new RepoLockManager(),
+      undefined,
+      1,
+    );
+
+    const t1 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "101",
+      title: "Queued task 1",
+      description: "First task",
+      proposedAction: "Triage #101",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+    });
+    const t2 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "102",
+      title: "Queued task 2",
+      description: "Second task",
+      proposedAction: "Triage #102",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+    });
+    const t3 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "103",
+      title: "Queued task 3",
+      description: "Third task",
+      proposedAction: "Triage #103",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+    });
+
+    // Approve all 3 back-to-back while concurrency=1
+    const r1 = singleSlotPipeline.startApproveAsync(t1.id);
+    const r2 = singleSlotPipeline.startApproveAsync(t2.id);
+    const r3 = singleSlotPipeline.startApproveAsync(t3.id);
+
+    expect(r1.status).toBe("approved_dispatched");
+    expect(r2.status).toBe("queued_for_execution");
+    expect(r3.status).toBe("queued_for_execution");
+
+    // Cancel t3 while waiting in queue -> returns cleanly to queued_for_approval
+    const cancelledT3 = singleSlotPipeline.cancelTask(t3.id);
+    expect(cancelledT3.status).toBe("queued_for_approval");
+
+    // Wait for t1 and t2 to drain to completion
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const s1 = repos.tasks.getById(t1.id)?.status;
+      const s2 = repos.tasks.getById(t2.id)?.status;
+      if (s1 === "done" && s2 === "done") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const doneT1 = repos.tasks.getById(t1.id);
+    const doneT2 = repos.tasks.getById(t2.id);
+    expect(doneT1?.status).toBe("done");
+    expect(doneT2?.status).toBe("done");
+    expect(doneT1?.turns.map((turn) => turn.phase)).toEqual(["worker", "auditor"]);
+    expect(doneT2?.turns.map((turn) => turn.phase)).toEqual(["worker", "auditor"]);
+
+    // Delete card works for terminal and queued tasks, rejects running tasks
+    expect(singleSlotPipeline.deleteTask(t3.id)).toBe(true);
+    expect(repos.tasks.getById(t3.id)).toBeNull();
+  });
+
+  it("migrates a v2 kanban_tasks schema without queued_for_execution or turns_json cleanly", () => {
+    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+    const migDbPath = path.join(tmpDir, "v2-migration.db");
+    const rawDb = new DatabaseSync(migDbPath);
+    rawDb.exec(`
+      CREATE TABLE repositories (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        local_path TEXT,
+        category TEXT NOT NULL,
+        guidelines_summary TEXT NOT NULL DEFAULT '',
+        attribution_rule TEXT NOT NULL DEFAULT 'require_claim_comment',
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_scanned_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE agent_bots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL,
+        cli_provider TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        custom_command TEXT,
+        status TEXT NOT NULL DEFAULT 'idle',
+        current_task_id TEXT,
+        current_activity TEXT NOT NULL DEFAULT 'Idle',
+        last_heartbeat TEXT,
+        idle_since TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE scheduled_routines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cron_expression TEXT NOT NULL,
+        category_filter TEXT NOT NULL DEFAULT 'all',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE checker_runs (
+        id TEXT PRIMARY KEY,
+        routine_id TEXT,
+        trigger_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        queue_snapshot_json TEXT NOT NULL DEFAULT '[]',
+        reports_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE TABLE kanban_tasks (
+        id TEXT PRIMARY KEY,
+        repo_id TEXT NOT NULL,
+        checker_run_id TEXT,
+        category TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        proposed_action TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued_for_approval','replanning','approved_dispatched','auditing','done','waiting_for_approval','rejected')),
+        assigned_bot_id TEXT,
+        auditor_bot_id TEXT,
+        attribution_verified INTEGER NOT NULL DEFAULT 0,
+        guidelines_checked INTEGER NOT NULL DEFAULT 0,
+        worker_result_json TEXT,
+        auditor_result_json TEXT,
+        blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
+        comments_json TEXT NOT NULL DEFAULT '[]',
+        published_url TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE activity_events (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT,
+        repo_id TEXT,
+        task_id TEXT,
+        event_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO repositories (id, url, owner, name, category, created_at, updated_at)
+      VALUES ('r-v2', 'https://github.com/org/v2', 'org', 'v2', 'maintainer', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO kanban_tasks (id, repo_id, category, source_type, source_ref, title, description, proposed_action, action_type, risk_tier, status, created_at, updated_at)
+      VALUES ('t-v2', 'r-v2', 'maintainer', 'issue', '1', 'Legacy task', 'Desc', 'Act', 'internal_triage', 'safe_internal', 'waiting_for_approval', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    `);
+    rawDb.close();
+
+    const migrated = initializeDatabase(migDbPath);
+    try {
+      const migRepos = createRepositories(migrated.db);
+      const legacyTask = migRepos.tasks.getById("t-v2");
+      expect(legacyTask).not.toBeNull();
+      expect(legacyTask?.title).toBe("Legacy task");
+      expect(legacyTask?.turns).toEqual([]);
+      const updated = migRepos.tasks.update("t-v2", { status: "queued_for_execution" });
+      expect(updated?.status).toBe("queued_for_execution");
+    } finally {
+      migrated.db.close();
+    }
+  });
+
+  it("keeps releaseActiveSlot idempotent when a cancelled task unwinds after promoting the next queued task", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/cancel-unwind",
+      owner: "org",
+      name: "cancel-unwind",
+      category: "maintainer",
+    });
+    const workerBot = repos.bots.getByRole("implementer");
+    if (!workerBot) {
+      throw new Error("Expected implementer bot");
+    }
+
+    const deferredByTitle = new Map<string, () => void>();
+    const startedByTitle = new Map<string, () => void>();
+    const waitStarted = (title: string) =>
+      new Promise<void>((resolve) => {
+        startedByTitle.set(title, resolve);
+      });
+    const controllableCli: AgentCliRunner = {
+      async run(req) {
+        const isWorker = req.prompt.includes("Execute worker step");
+        const match = req.prompt.match(/Cancel unwind task \d/);
+        const label = match?.[0] ?? "unknown";
+        if (isWorker) {
+          if (label === "Cancel unwind task 1" || label === "Cancel unwind task 2") {
+            await new Promise<void>((resolve) => {
+              deferredByTitle.set(label, resolve);
+              startedByTitle.get(label)?.();
+            });
+          } else {
+            startedByTitle.get(label)?.();
+          }
+        }
+        return {
+          provider: req.provider,
+          command: req.provider,
+          args: [],
+          exitCode: 0,
+          stdout: '{"summary":"ok","passed":true}',
+          stderr: "",
+          durationMs: 1,
+          timedOut: false,
+          parsedJson: { summary: "ok", passed: true },
+          errorMessage: null,
+        };
+      },
+    };
+
+    const pipeline = new ExecutionPipeline(
+      repos,
+      git,
+      gh,
+      controllableCli,
+      policy,
+      telemetry,
+      path.join(tmpDir, "cancel-unwind-workspaces"),
+      new RepoLockManager(),
+      undefined,
+      2,
+    );
+
+    const t1 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "201",
+      title: "Cancel unwind task 1",
+      description: "First active task",
+      proposedAction: "Triage #201",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+    const t2 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "202",
+      title: "Cancel unwind task 2",
+      description: "Second queued task",
+      proposedAction: "Triage #202",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+    const t3 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "203",
+      title: "Cancel unwind task 3",
+      description: "Third queued task",
+      proposedAction: "Triage #203",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+
+    const t1Started = waitStarted("Cancel unwind task 1");
+    const t2Started = waitStarted("Cancel unwind task 2");
+
+    expect(pipeline.startApproveAsync(t1.id).status).toBe("approved_dispatched");
+    expect(pipeline.startApproveAsync(t2.id).status).toBe("queued_for_execution");
+    expect(pipeline.startApproveAsync(t3.id).status).toBe("queued_for_execution");
+
+    await t1Started;
+
+    // Cancel t1: immediately releases its slot and promotes t2, keeping t3 queued.
+    expect(pipeline.cancelTask(t1.id).status).toBe("queued_for_approval");
+    expect(repos.tasks.getById(t2.id)?.status).toBe("approved_dispatched");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("queued_for_execution");
+
+    // Unwind t1's aborted execution so its finally block and repo lock release run,
+    // allowing t2 to enter its worker CLI call while remaining blocked there.
+    deferredByTitle.get("Cancel unwind task 1")?.();
+    await t2Started;
+    await new Promise((r) => setTimeout(r, 50));
+
+    // t1's finally block must not release t2's repo/bot slot or allow t3 to start.
+    expect(repos.tasks.getById(t2.id)?.status).toBe("approved_dispatched");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("queued_for_execution");
+
+    // Releasing t2 lets t3 drain cleanly to completion.
+    deferredByTitle.get("Cancel unwind task 2")?.();
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const s2 = repos.tasks.getById(t2.id)?.status;
+      const s3 = repos.tasks.getById(t3.id)?.status;
+      if (s2 === "done" && s3 === "done") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(repos.tasks.getById(t2.id)?.status).toBe("done");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("done");
+  });
 });

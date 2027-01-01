@@ -794,6 +794,32 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     expect(rejectRes.status).toBe(200);
     expect(((await rejectRes.json()) as KanbanTask).status).toBe("rejected");
 
+    // Delete card API: works on non-executing task, rejects actively running task with 409
+    const runningTask = live.instance.repos.tasks.create({
+      repoId: maintRepo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "888",
+      title: "Running task cannot be deleted",
+      description: "Active",
+      proposedAction: "Triage",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      status: "approved_dispatched",
+    });
+    const blockedDeleteTaskRes = await fetch(`${live.baseUrl}/api/tasks/${runningTask.id}`, {
+      method: "DELETE",
+    });
+    expect(blockedDeleteTaskRes.status).toBe(409);
+
+    live.instance.repos.tasks.update(runningTask.id, { status: "queued_for_approval" });
+    const okDeleteTaskRes = await fetch(`${live.baseUrl}/api/tasks/${runningTask.id}`, {
+      method: "DELETE",
+    });
+    expect(okDeleteTaskRes.status).toBe(200);
+    expect(await okDeleteTaskRes.json()).toEqual({ deleted: true });
+    expect((await fetch(`${live.baseUrl}/api/tasks/${runningTask.id}`)).status).toBe(404);
+
     // 6. Final overview KPI verification
     const finalOverview = (await (
       await fetch(`${live.baseUrl}/api/overview`)

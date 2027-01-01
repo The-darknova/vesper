@@ -29,6 +29,7 @@ function makeTask(overrides: Partial<KanbanTask> = {}): KanbanTask {
     auditorResult: null,
     blockingReasons: [],
     comments: [],
+    turns: [],
     revision: 1,
     createdAt: "2026-12-30T05:50:00.000Z",
     updatedAt: "2026-12-30T05:58:00.000Z",

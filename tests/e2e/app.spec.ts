@@ -100,13 +100,38 @@ test.describe
       await expect(page.getByTestId("repo-card-acme/sdk-client")).toBeVisible();
       await expect(page.getByTestId("repo-card-upstream/oss-cli")).toBeVisible();
 
-      // 2. Orchestration: Verify 7 bots, create scheduled routine, trigger Checker run
+      // Verify bulk Re-inspect All Guidelines & editable category instructions
+      await page.getByTestId("inspect-all-guidelines-btn").click();
+      await expect(page.getByTestId("fleet-notice-banner")).toContainText("Re-inspected 3");
+
+      await page.getByTestId("edit-category-policy-maintainer").click();
+      await page
+        .getByTestId("new-category-instruction-maintainer")
+        .fill("Prefer small focused pull requests.");
+      await page.getByTestId("add-category-instruction-maintainer").click();
+      await page.getByTestId("save-category-policy-maintainer").click();
+      await expect(page.getByTestId("category-rule-card-maintainer")).toContainText(
+        "Prefer small focused pull requests.",
+      );
+      await page.getByTestId("edit-category-policy-maintainer").click();
+      await page.getByTestId("reset-category-policy-maintainer").click();
+
+      // 2. Orchestration: Verify 7 bots, custom prompt + bulk Save All, create routine, trigger Checker run
       await page.getByTestId("nav-orchestration").click();
       await expect(page.getByTestId("orchestration-page")).toBeVisible();
 
       for (const botName of EXPECTED_BOT_NAMES) {
         await expect(page.getByTestId(`roster-bot-${botName}`)).toBeVisible();
       }
+
+      await page.getByTestId("toggle-bot-prompt-Atlas-Checker").click();
+      await page
+        .getByTestId("bot-prompt-input-Atlas-Checker")
+        .fill("Coordinate strictly according to each repository category policy.");
+      await page.getByTestId("save-all-bots-btn").click();
+      await expect(page.getByTestId("orchestration-notice-banner")).toContainText(
+        "Saved configuration for 1 agent bot(s).",
+      );
 
       await page.getByTestId("routine-name-input").fill("Daily Multi-Category Sweep");
       await page.getByTestId("routine-cron-input").fill("0 9 * * *");
@@ -127,8 +152,10 @@ test.describe
       await expect(page.getByTestId("kanban-page")).toBeVisible();
 
       const queuedCol = page.getByTestId("kanban-col-queued");
+      const queuedExecCol = page.getByTestId("kanban-col-queued_execution");
       const waitingCol = page.getByTestId("kanban-col-waiting");
       const doneCol = page.getByTestId("kanban-col-done");
+      await expect(queuedExecCol).toBeVisible();
 
       const safeMergeCard = queuedCol.locator("button", {
         hasText: "Validate and merge PR #12",
@@ -175,6 +202,7 @@ test.describe
       await page.getByTestId("approve-dispatch-btn").click();
 
       await expect(modal).toContainText("Done", { timeout: 20_000 });
+      await expect(page.getByTestId("task-turns-section")).toBeVisible();
       await expect(page.getByTestId("task-worker-result")).toContainText("Succeeded");
       await expect(page.getByTestId("task-auditor-result")).toContainText("AUDIT PASSED");
       await page.getByTestId("close-task-modal-btn").click();
@@ -201,6 +229,14 @@ test.describe
       await expect(
         waitingCol.locator("button", { hasText: "Reject non-compliant PR #15" }),
       ).toBeVisible();
+
+      // 3f. Exercise two-click Delete Card flow on a non-executing task? Keep PR #15 for Overview KPI assertion (0 / 1 waiting),
+      // verify Delete Card confirmation opens & cancels cleanly.
+      await waitingCol.locator("button", { hasText: "Reject non-compliant PR #15" }).click();
+      await expect(modal).toBeVisible();
+      await page.getByTestId("delete-task-btn").click();
+      await expect(page.getByTestId("confirm-delete-task-btn")).toBeVisible();
+      await page.getByTestId("close-task-modal-btn").click();
 
       // 3d. External public action (Collaborator PR #9 iteration) -> Waiting for Approval -> Approve & Publish -> Done
       await queuedCol.locator("button", { hasText: "Iterate on PR #9" }).click();

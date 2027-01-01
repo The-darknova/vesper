@@ -67,8 +67,119 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE agent_bots ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT '';");
   }
 
+  // Migrate kanban_tasks to support 'queued_for_execution' status and turns_json column.
+  const kanbanTableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'kanban_tasks'")
+    .get() as { sql?: string } | undefined;
+  const needsKanbanRebuild =
+    typeof kanbanTableRow?.sql === "string" && !kanbanTableRow.sql.includes("queued_for_execution");
+
+  if (needsKanbanRebuild) {
+    const existingCols = new Set(
+      (db.prepare("PRAGMA table_info(kanban_tasks)").all() as Array<{ name: string }>).map(
+        (col) => col.name,
+      ),
+    );
+    const turnsSelect = existingCols.has("turns_json") ? "turns_json" : "'[]'";
+    const publishedSelect = existingCols.has("published_url") ? "published_url" : "NULL";
+
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec(`
+        CREATE TABLE kanban_tasks_v3 (
+          id TEXT PRIMARY KEY,
+          repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+          checker_run_id TEXT REFERENCES checker_runs(id) ON DELETE SET NULL,
+          category TEXT NOT NULL CHECK (category IN ('maintainer', 'collaborator', 'contributor')),
+          source_type TEXT NOT NULL CHECK (source_type IN ('issue', 'pr', 'e2e_finding', 'scheduled_scan')),
+          source_ref TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          proposed_action TEXT NOT NULL,
+          action_type TEXT NOT NULL CHECK (
+            action_type IN (
+              'internal_triage',
+              'code_review',
+              'e2e_verification',
+              'conflict_resolution',
+              'validated_merge',
+              'public_comment',
+              'claim_or_attribution',
+              'open_pr',
+              'iterate_pr',
+              'file_issue',
+              'reject_pr'
+            )
+          ),
+          risk_tier TEXT NOT NULL CHECK (
+            risk_tier IN ('safe_internal', 'safe_validated_merge', 'external_public_action')
+          ),
+          status TEXT NOT NULL CHECK (
+            status IN (
+              'queued_for_approval',
+              'replanning',
+              'queued_for_execution',
+              'approved_dispatched',
+              'auditing',
+              'done',
+              'waiting_for_approval',
+              'rejected'
+            )
+          ),
+          assigned_bot_id TEXT REFERENCES agent_bots(id) ON DELETE SET NULL,
+          auditor_bot_id TEXT REFERENCES agent_bots(id) ON DELETE SET NULL,
+          attribution_verified INTEGER NOT NULL DEFAULT 0,
+          guidelines_checked INTEGER NOT NULL DEFAULT 0,
+          worker_result_json TEXT,
+          auditor_result_json TEXT,
+          blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
+          comments_json TEXT NOT NULL DEFAULT '[]',
+          turns_json TEXT NOT NULL DEFAULT '[]',
+          published_url TEXT,
+          revision INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO kanban_tasks_v3 (
+          id, repo_id, checker_run_id, category, source_type, source_ref,
+          title, description, proposed_action, action_type, risk_tier, status,
+          assigned_bot_id, auditor_bot_id, attribution_verified, guidelines_checked,
+          worker_result_json, auditor_result_json, blocking_reasons_json,
+          comments_json, turns_json, published_url, revision, created_at, updated_at
+        )
+        SELECT
+          id, repo_id, checker_run_id, category, source_type, source_ref,
+          title, description, proposed_action, action_type, risk_tier, status,
+          assigned_bot_id, auditor_bot_id, attribution_verified, guidelines_checked,
+          worker_result_json, auditor_result_json, blocking_reasons_json,
+          comments_json, ${turnsSelect}, ${publishedSelect}, revision, created_at, updated_at
+        FROM kanban_tasks;
+
+        DROP TABLE kanban_tasks;
+        ALTER TABLE kanban_tasks_v3 RENAME TO kanban_tasks;
+      `);
+      db.exec("COMMIT;");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
+      throw error;
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
+  } else if (!taskCols.some((col) => col.name === "turns_json")) {
+    db.exec("ALTER TABLE kanban_tasks ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]';");
+  }
+
   // Add performance and integrity indexes idempotently.
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_kanban_tasks_repo_id ON kanban_tasks(repo_id);
+    CREATE INDEX IF NOT EXISTS idx_kanban_tasks_status ON kanban_tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_kanban_tasks_dedup ON kanban_tasks(repo_id, source_type, source_ref, action_type, status);
     CREATE INDEX IF NOT EXISTS idx_activity_events_task_id ON activity_events(task_id);
     CREATE INDEX IF NOT EXISTS idx_kanban_tasks_checker_run_id ON kanban_tasks(checker_run_id);
     CREATE INDEX IF NOT EXISTS idx_checker_runs_started_at ON checker_runs(started_at DESC);
@@ -84,7 +195,7 @@ export function initializeSchema(db: DatabaseSync): void {
     // Existing duplicate legacy rows may prevent unique index creation; enforce at app layer too.
   }
 
-  db.exec("PRAGMA user_version = 2;");
+  db.exec("PRAGMA user_version = 3;");
 }
 
 export interface MaintenanceOptions {
@@ -218,7 +329,7 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
 
     const interruptedTasks = db
       .prepare(
-        "SELECT id, repo_id, status, worker_result_json, blocking_reasons_json FROM kanban_tasks WHERE status IN ('approved_dispatched', 'auditing', 'replanning')",
+        "SELECT id, repo_id, status, worker_result_json, blocking_reasons_json FROM kanban_tasks WHERE status IN ('queued_for_execution', 'approved_dispatched', 'auditing', 'replanning')",
       )
       .all() as Array<{
       id: string;
@@ -347,7 +458,7 @@ export function recoverInterruptedState(db: DatabaseSync): RecoveryReport {
       // Unexecuted tasks return to queued_for_approval so they cannot bypass worker/auditor gates.
       const hasWorkerResult = Boolean(task.worker_result_json);
       const nextStatus =
-        task.status === "replanning" || !hasWorkerResult
+        task.status === "replanning" || task.status === "queued_for_execution" || !hasWorkerResult
           ? "queued_for_approval"
           : "waiting_for_approval";
       updateTaskStmt.run(nextStatus, JSON.stringify(existingReasons), now, task.id);

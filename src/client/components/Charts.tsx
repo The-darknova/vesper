@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useId, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   OverviewKpis,
   OverviewOutcomeByCategory,
@@ -85,8 +85,11 @@ const TIME_WINDOWS: readonly TimeWindowHours[] = [6, 12, 24];
 export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) {
   const reactId = useId();
   const idPrefix = `ts-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const figureRef = useRef<HTMLElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const bucketRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
+  const [chartWidth, setChartWidth] = useState(680);
   const [windowHours, setWindowHours] = useState<TimeWindowHours>(24);
   const [visibleSeries, setVisibleSeries] = useState<Record<ActivitySeriesKey, boolean>>({
     info: true,
@@ -96,6 +99,22 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
   });
   const [hoveredBucket, setHoveredBucket] = useState<string | null>(null);
   const [pinnedBucket, setPinnedBucket] = useState<string | null>(null);
+
+  useEffect(() => {
+    const el = figureRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextWidth = Math.max(320, Math.round(el.getBoundingClientRect().width));
+      setChartWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const buckets = useMemo(() => buildContinuousTimeSeries(data, windowHours), [data, windowHours]);
 
@@ -111,14 +130,14 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
     [summary.peakValue],
   );
 
-  const width = 680;
-  const height = 236;
+  const width = chartWidth;
+  const height = 224;
   const padLeft = 36;
   const padRight = 16;
   const padTop = 26;
   const padBottom = 36;
-  const plotWidth = width - padLeft - padRight;
-  const plotHeight = height - padTop - padBottom;
+  const plotWidth = Math.max(1, width - padLeft - padRight);
+  const plotHeight = Math.max(1, height - padTop - padBottom);
   const baselineY = padTop + plotHeight;
 
   const slotWidth = buckets.length > 0 ? plotWidth / buckets.length : plotWidth;
@@ -165,6 +184,19 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
       : activeCenterPct > 76
         ? { left: `${activeCenterPct}%`, transform: "translateX(-100%)" }
         : { left: `${activeCenterPct}%`, transform: "translateX(-50%)" };
+
+  function handleOverlayPointerMove(clientX: number): void {
+    const el = overlayRef.current;
+    if (!el || buckets.length === 0) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (clientX - rect.left) / rect.width;
+    const index = Math.max(0, Math.min(buckets.length - 1, Math.floor(ratio * buckets.length)));
+    const target = buckets[index];
+    if (target) {
+      setHoveredBucket((prev) => (prev === target.bucket ? prev : target.bucket));
+    }
+  }
 
   function handleWindowChange(next: TimeWindowHours): void {
     setWindowHours(next);
@@ -276,12 +308,15 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
           No telemetry buckets recorded yet. Run a Checker scan or approve a task.
         </div>
       ) : (
-        <figure className="relative m-0">
+        <figure ref={figureRef} className="relative m-0 w-full">
           <svg
             viewBox={`0 0 ${width} ${height}`}
+            width="100%"
+            height={height}
             role="img"
             aria-label={`Activity Over Time chart covering ${windowHours} hours with ${summary.totalEvents} visible events`}
-            className="w-full h-56 overflow-visible"
+            className="block w-full overflow-visible"
+            style={{ height: `${height}px` }}
           >
             <defs>
               {ACTIVITY_SERIES_ORDER.map((key) => {
@@ -542,14 +577,17 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
             })}
           </svg>
 
-          {/* Interactive overlay hit targets (keyboard navigable) */}
+          {/* Interactive overlay hit targets (keyboard navigable, 1:1 aligned to SVG plot box) */}
           <div
+            ref={overlayRef}
+            onPointerMove={(event) => handleOverlayPointerMove(event.clientX)}
+            onPointerLeave={() => setHoveredBucket(null)}
             className="absolute flex"
             style={{
-              left: `${(padLeft / width) * 100}%`,
-              right: `${(padRight / width) * 100}%`,
-              top: `${(padTop / height) * 100}%`,
-              bottom: `${(padBottom / height) * 100}%`,
+              left: `${padLeft}px`,
+              right: `${padRight}px`,
+              top: `${padTop}px`,
+              bottom: `${padBottom}px`,
             }}
           >
             {buckets.map((point, index) => {
@@ -564,7 +602,6 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
                   data-testid={`timeseries-bucket-${index}`}
                   aria-label={`${formatBucketRangeLocal(point.bucket)}: ${visibleTotal} visible events (${point.info} info, ${point.completed} completed, ${point.waitingApproval} waiting, ${point.blockedOrError} blocked or error)`}
                   onMouseEnter={() => setHoveredBucket(point.bucket)}
-                  onMouseLeave={() => setHoveredBucket(null)}
                   onFocus={() => setHoveredBucket(point.bucket)}
                   onBlur={() => setHoveredBucket(null)}
                   onClick={() =>
@@ -628,32 +665,34 @@ export function ActivityTimeSeriesChart({ data }: ActivityTimeSeriesChartProps) 
             </div>
           )}
 
-          {/* Accessible semantic data table alternative */}
-          <table className="sr-only">
-            <caption>Activity over time ({windowHours} hour window)</caption>
-            <thead>
-              <tr>
-                <th scope="col">Hour</th>
-                <th scope="col">Total</th>
-                <th scope="col">Info</th>
-                <th scope="col">Completed</th>
-                <th scope="col">Waiting</th>
-                <th scope="col">Blocked/Error</th>
-              </tr>
-            </thead>
-            <tbody>
-              {nonEmptyBuckets.map((b) => (
-                <tr key={b.bucket}>
-                  <td>{formatBucketRangeLocal(b.bucket)}</td>
-                  <td>{b.totalEvents}</td>
-                  <td>{b.info}</td>
-                  <td>{b.completed}</td>
-                  <td>{b.waitingApproval}</td>
-                  <td>{b.blockedOrError}</td>
+          {/* Accessible semantic data table alternative wrapped so Gecko hides caption */}
+          <div className="sr-only">
+            <table>
+              <caption>Activity over time ({windowHours} hour window)</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Hour</th>
+                  <th scope="col">Total</th>
+                  <th scope="col">Info</th>
+                  <th scope="col">Completed</th>
+                  <th scope="col">Waiting</th>
+                  <th scope="col">Blocked/Error</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {nonEmptyBuckets.map((b) => (
+                  <tr key={b.bucket}>
+                    <td>{formatBucketRangeLocal(b.bucket)}</td>
+                    <td>{b.totalEvents}</td>
+                    <td>{b.info}</td>
+                    <td>{b.completed}</td>
+                    <td>{b.waitingApproval}</td>
+                    <td>{b.blockedOrError}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </figure>
       )}
 

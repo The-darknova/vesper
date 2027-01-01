@@ -268,6 +268,25 @@ test.describe
       await bucketButtons.first().hover();
       await expect(page.getByTestId("timeseries-tooltip")).toBeVisible();
 
+      // Verify sr-only data table caption is visually clipped (no Gecko leak below axis)
+      const captionClipHeight = await timeSeriesChart
+        .locator("table caption")
+        .evaluate((el) => el.closest("div.sr-only")?.getBoundingClientRect().height ?? 999);
+      expect(captionClipHeight).toBeLessThanOrEqual(2);
+
+      // Verify hovered bucket button aligns 1:1 with SVG active indicator line
+      const midBucket = timeSeriesChart.getByTestId("timeseries-bucket-12");
+      await midBucket.hover();
+      const midBox = await midBucket.boundingBox();
+      const svgBox = await timeSeriesChart.locator("svg").boundingBox();
+      expect(midBox).not.toBeNull();
+      expect(svgBox).not.toBeNull();
+      const activeDotX = await timeSeriesChart
+        .locator("svg circle[fill='#ffffff']")
+        .evaluate((el) => Number.parseFloat(el.getAttribute("cx") ?? "-1"));
+      const expectedLocalX = (midBox?.x ?? 0) + (midBox?.width ?? 0) / 2 - (svgBox?.x ?? 0);
+      expect(Math.abs(activeDotX - expectedLocalX)).toBeLessThanOrEqual(2);
+
       const outcomeChart = page.getByTestId("outcome-category-chart");
       await expect(outcomeChart.locator("svg rect").first()).toBeVisible();
       await expect(outcomeChart).toContainText("Maintainer");

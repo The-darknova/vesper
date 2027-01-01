@@ -2,6 +2,7 @@ import type { DiagnosticsResponse, DiagnosticToolStatus } from "../../shared/api
 import type { SubprocessRunner } from "../../shared/contracts.js";
 import type { CliProvider } from "../../shared/types.js";
 import { validateCustomCommand } from "../../shared/validation.js";
+import { shouldUseAgentBinOverride } from "../adapters/agent-cli.js";
 import { NodeSubprocessRunner } from "../adapters/process.js";
 import type { DbRepositories } from "../db/repositories.js";
 
@@ -71,11 +72,8 @@ export async function collectDiagnostics(
   const providerProbes: Array<Promise<DiagnosticToolStatus>> = [];
 
   for (const bot of bots) {
-    const hasOverride = Boolean(agentOverride && agentOverride.length > 0);
     let bin = "";
-    if (hasOverride && agentOverride) {
-      bin = agentOverride;
-    } else if (bot.cliProvider === "custom") {
+    if (bot.cliProvider === "custom") {
       const validated = validateCustomCommand(bot.customCommand);
       if (!validated.ok) {
         const key = `${bot.cliProvider}:invalid:${bot.customCommand ?? ""}`;
@@ -96,6 +94,9 @@ export async function collectDiagnostics(
       bin = validated.value ?? "";
     } else {
       bin = bot.cliProvider;
+    }
+    if (agentOverride && shouldUseAgentBinOverride(agentOverride, bin)) {
+      bin = agentOverride;
     }
     const key = `${bot.cliProvider}:${bin}`;
     if (seenTargets.has(key)) continue;

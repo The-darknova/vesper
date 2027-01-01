@@ -9,6 +9,7 @@ import type {
   TaskComment,
 } from "../../shared/types.js";
 import type { DbRepositories } from "../db/repositories.js";
+import { DEFAULT_BOT_ROLE_PROMPTS } from "../db/seed.js";
 import { computeRiskTierForAction } from "../policy/category-rules.js";
 import type { TelemetryService } from "./telemetry.js";
 
@@ -189,9 +190,17 @@ export class OrchestratorEngine {
         }
       }
 
+      const categoryPolicy = this.repos.categoryPolicies.getByCategory(
+        repo?.category ?? existing.category,
+      );
+      const customPrompt = orchestratorBot?.customPrompt.trim() || DEFAULT_BOT_ROLE_PROMPTS.checker;
       const prompt = [
+        `Role Instructions: ${customPrompt}`,
         "You are the Vesper Orchestrator.",
         "Revise the Kanban task proposal based on the user's feedback.",
+        categoryPolicy && categoryPolicy.instructions.length > 0
+          ? `Category Policy Instructions (${categoryPolicy.title}):\n${categoryPolicy.instructions.map((rule) => `- ${rule}`).join("\n")}`
+          : "",
         `Repository: ${repo ? `${repo.owner}/${repo.name} (${repo.category})` : existing.repoId}`,
         `Current Title: ${existing.title}`,
         `Current ActionType: ${existing.actionType}`,
@@ -199,7 +208,9 @@ export class OrchestratorEngine {
         `Current ProposedAction: ${existing.proposedAction}`,
         `User Comment: ${trimmedComment}`,
         'Return JSON with keys: "title", "proposedAction", "actionType", "riskTier", "orchestratorReply".',
-      ].join("\n");
+      ]
+        .filter(Boolean)
+        .join("\n");
 
       let cliParsed: Record<string, unknown> | null = null;
       let cliStdout = "";

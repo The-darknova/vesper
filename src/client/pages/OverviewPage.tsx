@@ -79,7 +79,7 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
   }, []);
 
   return (
-    <div data-testid="overview-page" className="space-y-5">
+    <div data-testid="overview-page" className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
@@ -114,9 +114,9 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
       {/* Bento KPI Strip */}
       <section
         aria-label="Key Performance Indicators"
-        className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3"
+        className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4"
       >
-        <div data-testid="kpi-bots" className="rounded-2xl bento-card p-4 flex flex-col gap-2">
+        <div data-testid="kpi-bots" className="rounded-2xl bento-card p-5 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Active / Idle Bots</span>
             <span className="h-8 w-8 rounded-xl bg-[#9B8CFF]/12 border border-[#9B8CFF]/25 flex items-center justify-center text-[#CFC7FF]">
@@ -131,7 +131,7 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
           </div>
         </div>
 
-        <div data-testid="kpi-hitl" className="rounded-2xl bento-card p-4 flex flex-col gap-2">
+        <div data-testid="kpi-hitl" className="rounded-2xl bento-card p-5 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Queued / Waiting</span>
             <span className="h-8 w-8 rounded-xl bg-amber-400/12 border border-amber-400/25 flex items-center justify-center text-amber-300">
@@ -146,7 +146,7 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
           <div className="text-[11px] font-mono text-zinc-400">Human-in-the-loop gates</div>
         </div>
 
-        <div data-testid="kpi-done" className="rounded-2xl bento-card p-4 flex flex-col gap-2">
+        <div data-testid="kpi-done" className="rounded-2xl bento-card p-5 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Tasks Done</span>
             <span className="h-8 w-8 rounded-xl bg-emerald-400/12 border border-emerald-400/25 flex items-center justify-center text-emerald-300">
@@ -161,7 +161,7 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
           </div>
         </div>
 
-        <div data-testid="kpi-guards" className="rounded-2xl bento-card p-4 flex flex-col gap-2">
+        <div data-testid="kpi-guards" className="rounded-2xl bento-card p-5 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Policy Guards</span>
             <span className="h-8 w-8 rounded-xl bg-orange-400/12 border border-orange-400/25 flex items-center justify-center text-orange-300">
@@ -174,7 +174,7 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
           <div className="text-[11px] font-mono text-zinc-400">Hard blocks enforced</div>
         </div>
 
-        <div data-testid="kpi-duration" className="rounded-2xl bento-card p-4 flex flex-col gap-2">
+        <div data-testid="kpi-duration" className="rounded-2xl bento-card p-5 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">Mean Duration</span>
             <span className="h-8 w-8 rounded-xl bg-sky-400/12 border border-sky-400/25 flex items-center justify-center text-sky-300">
@@ -243,30 +243,28 @@ export function OverviewPage({ overview, loading, error, onRefresh }: OverviewPa
                       data-testid={`bot-status-row-${bot.name}`}
                       className="hover:bg-white/[0.02] transition-colors"
                     >
-                      <td className="py-2.5 pr-4 whitespace-nowrap">
+                      <td className="py-3 pr-4 whitespace-nowrap">
                         <div className="flex items-center gap-2.5">
                           <BotAvatar name={bot.name} status={bot.status} size="sm" />
                           <span className="font-semibold text-zinc-100">{bot.name}</span>
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap font-mono text-zinc-300">
+                      <td className="py-3 px-3 whitespace-nowrap font-mono text-zinc-300">
                         <span>{ROLE_LABELS[bot.role]}</span>
                         <span className="text-zinc-500"> / {bot.cliProvider}</span>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${state.badge}`}
                         >
                           {bot.status}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-zinc-200 max-w-[220px]">
-                        {state.doingLabel}
-                      </td>
-                      <td className="py-2.5 px-3 text-zinc-400 max-w-[260px]">
+                      <td className="py-3 px-3 text-zinc-200 max-w-[220px]">{state.doingLabel}</td>
+                      <td className="py-3 px-3 text-zinc-400 max-w-[260px]">
                         {state.notDoingLabel}
                       </td>
-                      <td className="py-2.5 pl-3 text-right font-mono text-zinc-500 whitespace-nowrap">
+                      <td className="py-3 pl-3 text-right font-mono text-zinc-500 whitespace-nowrap">
                         {formatTimestamp(bot.lastHeartbeat)}
                       </td>
                     </tr>

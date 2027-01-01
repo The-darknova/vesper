@@ -111,6 +111,7 @@ export function App() {
   useEffect(() => {
     const handlePopState = () => {
       setRoute(parseRoute(window.location.pathname));
+      window.scrollTo({ top: 0, behavior: "instant" });
     };
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
@@ -122,6 +123,7 @@ export function App() {
       if (current !== nextRoute) {
         window.history.pushState({}, "", nextRoute);
       }
+      window.scrollTo({ top: 0, behavior: "instant" });
     }
     setRoute(nextRoute);
   }, []);

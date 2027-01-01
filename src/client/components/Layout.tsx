@@ -336,8 +336,8 @@ export function Layout({
   return (
     <div className="min-h-screen obsidian-canvas text-zinc-100 flex flex-col">
       {/* Floating Obsidian Pill Header (NexusX + Solis inspired) */}
-      <div className="sticky top-0 z-30 px-3 sm:px-6 pt-3 pb-2">
-        <header className="mx-auto max-w-[1440px] rounded-2xl border border-white/[0.08] bg-[#111216]/88 backdrop-blur-xl px-3 sm:px-4 py-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.06)]">
+      <div className="sticky top-0 z-30 px-4 sm:px-6 lg:px-8 pt-3.5 pb-2.5">
+        <header className="mx-auto max-w-[1600px] rounded-2xl border border-white/[0.08] bg-[#111216]/88 backdrop-blur-xl px-4 sm:px-5 py-3 shadow-[0_12px_40px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.06)]">
           <div className="flex flex-wrap items-center justify-between gap-3">
             {/* Brand */}
             <a
@@ -465,8 +465,8 @@ export function Layout({
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 px-3 sm:px-6 pb-8 pt-2">
-        <div className="mx-auto max-w-[1440px] space-y-5">{children}</div>
+      <main className="flex-1 px-4 sm:px-6 lg:px-8 pb-10 pt-3">
+        <div className="mx-auto max-w-[1600px] space-y-6">{children}</div>
       </main>
     </div>
   );

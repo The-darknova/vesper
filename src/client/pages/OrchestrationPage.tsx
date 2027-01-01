@@ -470,7 +470,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
   };
 
   return (
-    <div data-testid="orchestration-page" className="space-y-5">
+    <div data-testid="orchestration-page" className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-white">
@@ -535,7 +535,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       )}
 
       {/* Environment Preflight Diagnostics */}
-      <section data-testid="preflight-diagnostics" className="rounded-3xl bento-card p-4 space-y-3">
+      <section data-testid="preflight-diagnostics" className="rounded-3xl bento-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-emerald-300" />
@@ -716,7 +716,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                               },
                             }));
                           }}
-                          className="rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                          className="vesper-select rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
                         >
                           <option value="claude">claude</option>
                           <option value="codex">codex</option>
@@ -929,7 +929,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                 data-testid="routine-category-select"
                 value={categoryFilter}
                 onChange={(e) => setCategoryFilter(e.target.value as RoutineCategoryFilter)}
-                className="w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                className="vesper-select w-full h-10 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
               >
                 <option value="all">All Categories</option>
                 <option value="maintainer">Maintainer Only</option>
@@ -1089,7 +1089,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                             onChange={(e) =>
                               setEditRoutineCategory(e.target.value as RoutineCategoryFilter)
                             }
-                            className="w-full h-9 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                            className="vesper-select w-full h-9 rounded-xl border border-white/10 bg-[#13151B] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
                           >
                             <option value="all">All Categories</option>
                             <option value="maintainer">Maintainer Only</option>

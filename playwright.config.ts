@@ -68,6 +68,7 @@ export default defineConfig({
       PORT: String(e2ePort),
       VESPER_HOST: "127.0.0.1",
       VESPER_DB_PATH: e2eDbPath,
+      VESPER_REPOS_DIR: e2eWorkspacesDir,
       VESPER_WORKSPACES_DIR: e2eWorkspacesDir,
       VESPER_GH_BIN: fakeGhBin,
       VESPER_AGENT_BIN: fakeAgentBin,

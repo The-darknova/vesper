@@ -664,14 +664,13 @@ describe("Security Hardening & Production Audit Regressions", () => {
       {
         bin: "agy",
         args: [
-          "-p",
           "--output-format",
           "json",
           "--no-server",
+          "--disable-slash-commands",
           "--model",
           "gemini",
-          "--",
-          dashPrompt,
+          `--print=${dashPrompt}`,
         ],
       },
       {
@@ -1131,6 +1130,296 @@ describe("Security Hardening & Production Audit Regressions", () => {
       close();
       if (prevAllowed === undefined) delete process.env.VESPER_ALLOWED_HOSTS;
       else process.env.VESPER_ALLOWED_HOSTS = prevAllowed;
+    }
+  });
+
+  it("audit fix: NDJSON envelope extraction and explicit error envelope handling", async () => {
+    const cliRunner = new NodeAgentCliRunner({
+      runner: {
+        async runCommand(bin, args) {
+          const isError = args.some((a) => a.includes("TRIGGER_ERROR"));
+          if (isError) {
+            return {
+              command: bin,
+              args,
+              exitCode: 0,
+              stdout: JSON.stringify({
+                type: "result",
+                is_error: true,
+                result: "Not logged in",
+              }),
+              stderr: "",
+              durationMs: 1,
+              timedOut: false,
+            };
+          }
+          const isStatusErr = args.some((a) => a.includes("TRIGGER_STATUS_ERROR"));
+          if (isStatusErr) {
+            return {
+              command: bin,
+              args,
+              exitCode: 0,
+              stdout: JSON.stringify({
+                status: "ERROR",
+                error: "Quota exhausted",
+              }),
+              stderr: "",
+              durationMs: 1,
+              timedOut: false,
+            };
+          }
+          return {
+            command: bin,
+            args,
+            exitCode: 0,
+            stdout: [
+              JSON.stringify({ type: "step_start", timestamp: 1 }),
+              JSON.stringify({
+                type: "text",
+                part: { text: 'Done.\n```json\n{"passed":true,"summary":"NDJSON ok"}\n```' },
+              }),
+              JSON.stringify({ type: "step_finish", reason: "stop" }),
+            ].join("\n"),
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+          };
+        },
+      },
+    });
+
+    const okRes = await cliRunner.run({ provider: "opencode", prompt: "Inspect PR" });
+    expect(okRes.exitCode).toBe(0);
+    expect(okRes.parsedJson).toEqual({ passed: true, summary: "NDJSON ok" });
+
+    const errRes = await cliRunner.run({ provider: "claude", prompt: "TRIGGER_ERROR" });
+    expect(errRes.exitCode).toBe(1);
+    expect(errRes.parsedJson).toBeNull();
+    expect(errRes.errorMessage).toContain("Not logged in");
+
+    const statusErrRes = await cliRunner.run({ provider: "agy", prompt: "TRIGGER_STATUS_ERROR" });
+    expect(statusErrRes.exitCode).toBe(1);
+    expect(statusErrRes.parsedJson).toBeNull();
+    expect(statusErrRes.errorMessage).toContain("Quota exhausted");
+  });
+
+  it("audit fix: agy envelope unwrapping preserves prose summary when fenced JSON omits summary", async () => {
+    const cliRunner = new NodeAgentCliRunner({
+      runner: {
+        async runCommand(bin, args) {
+          return {
+            command: bin,
+            args,
+            exitCode: 0,
+            stdout: JSON.stringify({
+              conversation_id: "conv-123",
+              status: "SUCCESS",
+              response: 'Assessment text.\n```json\n{"draftPayload":{"body":"hello"}}\n```',
+            }),
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+          };
+        },
+      },
+    });
+
+    const res = await cliRunner.run({ provider: "agy", prompt: "Assess issue" });
+    expect(res.exitCode).toBe(0);
+    expect(res.parsedJson).toEqual({
+      draftPayload: { body: "hello" },
+      summary: "Assessment text.",
+    });
+  });
+
+  it("audit fix: worker failure skips auditor CLI, deduplicates findings, emits error telemetry, blocks publish, and supports retry", async () => {
+    const {
+      app,
+      repos: appRepos,
+      close,
+    } = createApp({
+      dbPath: path.join(tmpDir, "retry-pipeline.db"),
+      reposDir: path.join(tmpDir, "retry-repos"),
+      startScheduler: false,
+      git: makeGitDouble(),
+      gh: makeGhDouble(),
+      agentCli: (() => {
+        let calls = 0;
+        return {
+          async run(req: AgentCliRunRequest): Promise<AgentCliRunResult> {
+            calls += 1;
+            if (calls === 1) {
+              return {
+                provider: req.provider,
+                command: req.provider,
+                args: [],
+                exitCode: 2,
+                stdout: "",
+                stderr: "Simulated CLI exit 2",
+                durationMs: 5,
+                timedOut: false,
+                parsedJson: null,
+                errorMessage: "Agent CLI 'agy' failed (2): Simulated CLI exit 2",
+              };
+            }
+            return {
+              provider: req.provider,
+              command: req.provider,
+              args: [],
+              exitCode: 0,
+              stdout: '{"summary":"Retried ok","passed":true}',
+              stderr: "",
+              durationMs: 5,
+              timedOut: false,
+              parsedJson: { summary: "Retried ok", passed: true },
+              errorMessage: null,
+            };
+          },
+        };
+      })(),
+    });
+
+    try {
+      const repo = appRepos.repos.create({
+        url: "https://github.com/org/retry-test",
+        owner: "org",
+        name: "retry-test",
+        category: "maintainer",
+        guidelinesInspected: true,
+      });
+      const task = appRepos.tasks.create({
+        repoId: repo.id,
+        category: "maintainer",
+        sourceType: "issue",
+        sourceRef: "42",
+        title: "Attribute issue #42",
+        description: "Test retry flow",
+        proposedAction: "Post attribution note",
+        actionType: "claim_or_attribution",
+        riskTier: "external_public_action",
+        guidelinesChecked: true,
+        attributionVerified: false,
+      });
+
+      const failApprove = await app.request(`/api/tasks/${task.id}/approve`, { method: "POST" });
+      expect(failApprove.status).toBe(200);
+      const failedTask = (await failApprove.json()) as KanbanTask;
+      expect(failedTask.status).toBe("waiting_for_approval");
+      expect(failedTask.workerResult?.success).toBe(false);
+      expect(failedTask.auditorResult?.passed).toBe(false);
+      // Auditor CLI was skipped on worker failure so findings are not duplicated.
+      expect(failedTask.auditorResult?.findings).toHaveLength(1);
+      expect(failedTask.blockingReasons).toHaveLength(1);
+      expect(failedTask.workerResult?.draftPayload?.body).toContain("Maintainer attribution note");
+
+      // worker_completed emitted with status: "error" so overview blockedOrError counts it.
+      const overviewRes = await app.request("/api/overview");
+      const overview = (await overviewRes.json()) as {
+        timeSeries: Array<{ blockedOrError: number }>;
+      };
+      expect(overview.timeSeries.some((p) => p.blockedOrError >= 1)).toBe(true);
+
+      // approve-final must refuse publishing a crashed worker's fallback draft.
+      const blockedPublish = await app.request(`/api/tasks/${task.id}/approve-final`, {
+        method: "POST",
+      });
+      expect(blockedPublish.status).toBe(409);
+
+      // Retry clears stale failure state and runs worker + auditor cleanly.
+      const retryRes = await app.request(`/api/tasks/${task.id}/retry`, { method: "POST" });
+      expect(retryRes.status).toBe(200);
+      const retriedTask = (await retryRes.json()) as KanbanTask;
+      expect(retriedTask.status).toBe("waiting_for_approval");
+      expect(retriedTask.workerResult?.success).toBe(true);
+      expect(retriedTask.auditorResult?.passed).toBe(true);
+      expect(retriedTask.blockingReasons).toHaveLength(0);
+    } finally {
+      close();
+    }
+  });
+
+  it("audit fix: checker sub-agent failure emits warning event without polluting task descriptions", async () => {
+    const {
+      app,
+      repos: appRepos,
+      close,
+    } = createApp({
+      dbPath: path.join(tmpDir, "checker-warn.db"),
+      reposDir: path.join(tmpDir, "checker-warn-repos"),
+      startScheduler: false,
+      git: makeGitDouble(),
+      gh: makeGhDouble({
+        async listIssues(repoSlug) {
+          return [
+            {
+              number: 5,
+              title: "Clean issue",
+              state: "OPEN",
+              author: "alice",
+              labels: ["bug"],
+              assignees: [],
+              url: `https://github.com/${repoSlug}/issues/5`,
+              updatedAt: new Date().toISOString(),
+            },
+          ];
+        },
+        async viewIssue(repoSlug, number) {
+          return {
+            number,
+            title: "Clean issue",
+            state: "OPEN",
+            author: "alice",
+            labels: ["bug"],
+            assignees: [],
+            url: `https://github.com/${repoSlug}/issues/${number}`,
+            updatedAt: new Date().toISOString(),
+            body: "Repro steps",
+            comments: [],
+          };
+        },
+      }),
+      agentCli: {
+        async run(req) {
+          return {
+            provider: req.provider,
+            command: req.provider,
+            args: [],
+            exitCode: 2,
+            stdout: "",
+            stderr: "boom",
+            durationMs: 2,
+            timedOut: false,
+            parsedJson: null,
+            errorMessage: "Agent CLI 'agy' failed (2): boom",
+          };
+        },
+      },
+    });
+
+    try {
+      appRepos.repos.create({
+        url: "https://github.com/org/clean-desc",
+        owner: "org",
+        name: "clean-desc",
+        category: "maintainer",
+        guidelinesInspected: true,
+      });
+
+      const runRes = await app.request("/api/checker/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(runRes.status).toBe(201);
+
+      const tasks = appRepos.tasks.list();
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]?.description).not.toContain("Sub-agent CLI exited");
+
+      const events = appRepos.events.listRecent(50);
+      expect(events.some((ev) => ev.eventType === "checker_subagent_warning")).toBe(true);
+    } finally {
+      close();
     }
   });
 });

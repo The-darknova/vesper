@@ -268,6 +268,26 @@ export function createKanbanRoutes(deps: KanbanRouteDeps): Hono {
     }
   });
 
+  router.post("/tasks/:id/retry", async (c) => {
+    const id = c.req.param("id");
+    try {
+      if (c.req.query("async") === "true") {
+        const dispatched = deps.pipeline.startRetryAsync(id);
+        return c.json(dispatched, 202);
+      }
+      const updated = await deps.pipeline.retryTask(id);
+      return c.json(updated);
+    } catch (error) {
+      if (error instanceof TaskNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      if (error instanceof InvalidTaskTransitionError) {
+        return c.json({ error: error.message, code: "INVALID_TRANSITION" }, 409);
+      }
+      throw error;
+    }
+  });
+
   router.post("/tasks/:id/cancel", (c) => {
     const id = c.req.param("id");
     try {

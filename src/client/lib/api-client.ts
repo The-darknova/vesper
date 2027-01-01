@@ -208,6 +208,13 @@ export const apiClient = {
     });
   },
 
+  retryTask(id: string, options?: { async?: boolean }): Promise<KanbanTask> {
+    const qs = options?.async ? "?async=true" : "";
+    return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/retry${qs}`, {
+      method: "POST",
+    });
+  },
+
   cancelTask(id: string): Promise<KanbanTask> {
     return requestJson<KanbanTask>(`/api/tasks/${encodeURIComponent(id)}/cancel`, {
       method: "POST",

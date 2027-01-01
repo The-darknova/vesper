@@ -157,6 +157,28 @@ test.describe
       const doneCol = page.getByTestId("kanban-col-done");
       await expect(queuedExecCol).toBeVisible();
 
+      // Verify Queued for Approval sits above the 5-column pipeline row
+      const queuedBox = await queuedCol.boundingBox();
+      const waitingBox = await waitingCol.boundingBox();
+      expect(queuedBox).not.toBeNull();
+      expect(waitingBox).not.toBeNull();
+      expect((queuedBox?.y ?? 0) + (queuedBox?.height ?? 0)).toBeLessThanOrEqual(
+        (waitingBox?.y ?? 0) + 4,
+      );
+
+      // Verify Kanban filter toolbar select and adjacent label do not overlap
+      const toolbarLayout = await page.evaluate(() => {
+        const repoSel = document.getElementById("kanban-repo-filter")?.getBoundingClientRect();
+        const catLabel = document
+          .querySelector('label[for="kanban-category-filter"]')
+          ?.getBoundingClientRect();
+        return {
+          repoRight: repoSel?.right ?? 0,
+          catLabelLeft: catLabel?.left ?? 0,
+        };
+      });
+      expect(toolbarLayout.repoRight).toBeLessThanOrEqual(toolbarLayout.catLabelLeft);
+
       const safeMergeCard = queuedCol.locator("button", {
         hasText: "Validate and merge PR #12",
       });
@@ -229,6 +251,19 @@ test.describe
       await expect(
         waitingCol.locator("button", { hasText: "Reject non-compliant PR #15" }),
       ).toBeVisible();
+
+      // Verify populated pipeline column body is independently scrollable and bounded
+      const waitingScrollInfo = await page
+        .getByTestId("kanban-col-scroll-waiting")
+        .evaluate((el) => {
+          const cs = window.getComputedStyle(el);
+          return {
+            overflowY: cs.overflowY,
+            height: el.getBoundingClientRect().height,
+          };
+        });
+      expect(waitingScrollInfo.overflowY).toBe("auto");
+      expect(waitingScrollInfo.height).toBeLessThanOrEqual(700);
 
       // 3f. Exercise two-click Delete Card flow on a non-executing task? Keep PR #15 for Overview KPI assertion (0 / 1 waiting),
       // verify Delete Card confirmation opens & cancels cleanly.

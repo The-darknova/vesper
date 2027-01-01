@@ -286,7 +286,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
   };
 
   return (
-    <div data-testid="fleet-page" className="space-y-5">
+    <div data-testid="fleet-page" className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-white">
@@ -364,7 +364,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
             <div
               key={card.category}
               data-testid={`category-rule-card-${card.category}`}
-              className="rounded-3xl bento-card p-5 space-y-3 flex flex-col"
+              className="rounded-3xl bento-card p-5 sm:p-6 space-y-3 flex flex-col"
             >
               <div className={`h-1 w-10 rounded-full ${barColor}`} />
               <div className="flex items-center justify-between gap-2">
@@ -553,7 +553,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                 data-testid="repo-category-select"
                 value={category}
                 onChange={(e) => setCategory(e.target.value as RepoCategory)}
-                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                className="vesper-select w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
               >
                 <option value="maintainer">Maintainer</option>
                 <option value="collaborator">Collaborator</option>
@@ -573,7 +573,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                 data-testid="repo-attribution-select"
                 value={attributionRule}
                 onChange={(e) => setAttributionRule(e.target.value as AttributionRule)}
-                className="w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                className="vesper-select w-full h-10 rounded-xl border border-white/10 bg-[#0B0C10] px-3 text-sm text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
               >
                 <option value="require_claim_comment">Claim Comment Required</option>
                 <option value="auto_assign">Auto Assign</option>
@@ -665,7 +665,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                 <article
                   key={repo.id}
                   data-testid={`repo-card-${slug}`}
-                  className="rounded-3xl bento-card p-5 space-y-4"
+                  className="rounded-3xl bento-card p-5 sm:p-6 space-y-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="space-y-1.5 min-w-0">
@@ -751,7 +751,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                             category: e.target.value as RepoCategory,
                           })
                         }
-                        className="w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
+                        className="vesper-select w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
                       >
                         <option value="maintainer">Maintainer</option>
                         <option value="collaborator">Collaborator</option>
@@ -777,7 +777,7 @@ export function FleetPage({ refreshSignal, onMutated }: FleetPageProps) {
                             attributionRule: e.target.value as AttributionRule,
                           })
                         }
-                        className="w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
+                        className="vesper-select w-full rounded-xl border border-white/10 bg-[#0B0C10] px-3 py-2 text-xs text-zinc-200 focus:border-[#9B8CFF] focus:outline-none"
                       >
                         <option value="require_claim_comment">Claim Comment Required</option>
                         <option value="auto_assign">Auto Assign</option>

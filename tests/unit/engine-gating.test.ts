@@ -1252,4 +1252,140 @@ describe("Milestone 3: Engine, Scheduler, Checker, Orchestrator & Gating", () =>
       migrated.db.close();
     }
   });
+
+  it("keeps releaseActiveSlot idempotent when a cancelled task unwinds after promoting the next queued task", async () => {
+    const repo = repos.repos.create({
+      url: "https://github.com/org/cancel-unwind",
+      owner: "org",
+      name: "cancel-unwind",
+      category: "maintainer",
+    });
+    const workerBot = repos.bots.getByRole("implementer");
+    if (!workerBot) {
+      throw new Error("Expected implementer bot");
+    }
+
+    const deferredByTitle = new Map<string, () => void>();
+    const startedByTitle = new Map<string, () => void>();
+    const waitStarted = (title: string) =>
+      new Promise<void>((resolve) => {
+        startedByTitle.set(title, resolve);
+      });
+    const controllableCli: AgentCliRunner = {
+      async run(req) {
+        const isWorker = req.prompt.includes("Execute worker step");
+        const match = req.prompt.match(/Cancel unwind task \d/);
+        const label = match?.[0] ?? "unknown";
+        if (isWorker) {
+          if (label === "Cancel unwind task 1" || label === "Cancel unwind task 2") {
+            await new Promise<void>((resolve) => {
+              deferredByTitle.set(label, resolve);
+              startedByTitle.get(label)?.();
+            });
+          } else {
+            startedByTitle.get(label)?.();
+          }
+        }
+        return {
+          provider: req.provider,
+          command: req.provider,
+          args: [],
+          exitCode: 0,
+          stdout: '{"summary":"ok","passed":true}',
+          stderr: "",
+          durationMs: 1,
+          timedOut: false,
+          parsedJson: { summary: "ok", passed: true },
+          errorMessage: null,
+        };
+      },
+    };
+
+    const pipeline = new ExecutionPipeline(
+      repos,
+      git,
+      gh,
+      controllableCli,
+      policy,
+      telemetry,
+      path.join(tmpDir, "cancel-unwind-workspaces"),
+      new RepoLockManager(),
+      undefined,
+      2,
+    );
+
+    const t1 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "201",
+      title: "Cancel unwind task 1",
+      description: "First active task",
+      proposedAction: "Triage #201",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+    const t2 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "202",
+      title: "Cancel unwind task 2",
+      description: "Second queued task",
+      proposedAction: "Triage #202",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+    const t3 = repos.tasks.create({
+      repoId: repo.id,
+      category: "maintainer",
+      sourceType: "issue",
+      sourceRef: "203",
+      title: "Cancel unwind task 3",
+      description: "Third queued task",
+      proposedAction: "Triage #203",
+      actionType: "internal_triage",
+      riskTier: "safe_internal",
+      assignedBotId: workerBot.id,
+    });
+
+    const t1Started = waitStarted("Cancel unwind task 1");
+    const t2Started = waitStarted("Cancel unwind task 2");
+
+    expect(pipeline.startApproveAsync(t1.id).status).toBe("approved_dispatched");
+    expect(pipeline.startApproveAsync(t2.id).status).toBe("queued_for_execution");
+    expect(pipeline.startApproveAsync(t3.id).status).toBe("queued_for_execution");
+
+    await t1Started;
+
+    // Cancel t1: immediately releases its slot and promotes t2, keeping t3 queued.
+    expect(pipeline.cancelTask(t1.id).status).toBe("queued_for_approval");
+    expect(repos.tasks.getById(t2.id)?.status).toBe("approved_dispatched");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("queued_for_execution");
+
+    // Unwind t1's aborted execution so its finally block and repo lock release run,
+    // allowing t2 to enter its worker CLI call while remaining blocked there.
+    deferredByTitle.get("Cancel unwind task 1")?.();
+    await t2Started;
+    await new Promise((r) => setTimeout(r, 50));
+
+    // t1's finally block must not release t2's repo/bot slot or allow t3 to start.
+    expect(repos.tasks.getById(t2.id)?.status).toBe("approved_dispatched");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("queued_for_execution");
+
+    // Releasing t2 lets t3 drain cleanly to completion.
+    deferredByTitle.get("Cancel unwind task 2")?.();
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const s2 = repos.tasks.getById(t2.id)?.status;
+      const s3 = repos.tasks.getById(t3.id)?.status;
+      if (s2 === "done" && s3 === "done") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(repos.tasks.getById(t2.id)?.status).toBe("done");
+    expect(repos.tasks.getById(t3.id)?.status).toBe("done");
+  });
 });

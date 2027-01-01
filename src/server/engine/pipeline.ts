@@ -259,7 +259,9 @@ export class ExecutionPipeline {
   }
 
   private releaseActiveSlot(task: KanbanTask): void {
-    this.activeTaskIds.delete(task.id);
+    if (!this.activeTaskIds.delete(task.id)) {
+      return;
+    }
     this.activeRepoIds.delete(task.repoId);
     if (task.assignedBotId) {
       this.activeBotIds.delete(task.assignedBotId);

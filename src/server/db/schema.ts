@@ -17,6 +17,13 @@ CREATE TABLE IF NOT EXISTS repositories (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS category_policies (
+  category TEXT PRIMARY KEY CHECK (category IN ('maintainer', 'collaborator', 'contributor')),
+  title TEXT NOT NULL,
+  instructions_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS agent_bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,

@@ -22,7 +22,11 @@ const GUIDELINE_CANDIDATE_FILES = [
   "CONTRIBUTING.md",
   ".github/CONTRIBUTING.md",
   "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
   ".github/pull_request_template.md",
+  ".github/PULL_REQUEST_TEMPLATE.md",
+  "CODE_OF_CONDUCT.md",
   "README.md",
 ];
 
@@ -78,7 +82,7 @@ const CHECK_PATTERNS: Array<{ pattern: RegExp; command: string }> = [
   { pattern: /\bbiome\s+check\b/i, command: "biome check ." },
 ];
 
-function detectAttributionRuleFromText(combinedText: string): AttributionRule {
+function detectAttributionRuleFromText(combinedText: string): AttributionRule | null {
   if (
     /\b(maintainer approval|wait for approval|approved by a maintainer|wait to be assigned|do not open a pr until approved|maintainer must approve|maintainer assignment required)\b/i.test(
       combinedText,
@@ -92,7 +96,7 @@ function detectAttributionRuleFromText(combinedText: string): AttributionRule {
   }
 
   if (
-    /\b(claim|comment on the issue|comment before working|ask to be assigned|before opening a pull request|attribution)\b/i.test(
+    /\b(claim the issue|claim an issue|comment on the issue to claim|comment to claim|comment before working|ask to be assigned|claim\b.{0,40}\bbefore\b.{0,25}\b(working|opening|implementing|submitting)|before opening a pull request.{0,40}\b(claim|comment|assign))\b/i.test(
       combinedText,
     )
   ) {
@@ -107,7 +111,7 @@ function detectAttributionRuleFromText(combinedText: string): AttributionRule {
     return "none";
   }
 
-  return "require_claim_comment";
+  return null;
 }
 
 function detectRequiredChecksFromText(combinedText: string): string[] {
@@ -189,8 +193,8 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
     if (!isDirectory) {
       return {
         guidelinesFound: false,
-        guidelinesSummary: `Local repository clone not present for '${repoPathOrSlug}'; using default attribution policy (require_claim_comment).`,
-        detectedAttributionRule: "require_claim_comment",
+        guidelinesSummary: `Local repository clone not present for '${repoPathOrSlug}'; keeping current attribution policy.`,
+        detectedAttributionRule: null,
         requiredChecks: [],
         inspectedFiles: [],
       };
@@ -221,8 +225,8 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
       return {
         guidelinesFound: false,
         guidelinesSummary:
-          "No CONTRIBUTING.md, AGENTS.md, PR template, or README.md found; defaulting to require_claim_comment.",
-        detectedAttributionRule: "require_claim_comment",
+          "No CONTRIBUTING.md, AGENTS.md, PR template, CODE_OF_CONDUCT.md, or README.md found; keeping current attribution policy.",
+        detectedAttributionRule: null,
         requiredChecks: [],
         inspectedFiles: [],
       };
@@ -235,10 +239,13 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
       requiredChecks.length > 0
         ? `Required checks: ${requiredChecks.join(", ")}.`
         : "No explicit check commands listed.";
+    const ruleText = detectedAttributionRule
+      ? `Attribution rule: ${detectedAttributionRule}.`
+      : "Attribution rule: not specified in docs (keeping current policy).";
 
     return {
       guidelinesFound: true,
-      guidelinesSummary: `Inspected ${inspectedFiles.join(", ")}. Attribution rule: ${detectedAttributionRule}. ${checksText}`,
+      guidelinesSummary: `Inspected ${inspectedFiles.join(", ")}. ${ruleText} ${checksText}`,
       detectedAttributionRule,
       requiredChecks,
       inspectedFiles,

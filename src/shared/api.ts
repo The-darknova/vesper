@@ -119,6 +119,26 @@ export interface UpdateRepoRequest {
   defaultBranch?: string;
 }
 
+export interface UpdateCategoryPolicyRequest {
+  instructions: string[];
+}
+
+export interface InspectAllGuidelinesItemResult {
+  repoId: string;
+  slug: string;
+  ok: boolean;
+  guidelinesInspected: boolean;
+  summary: string;
+  error?: string;
+}
+
+export interface InspectAllGuidelinesResponse {
+  total: number;
+  inspected: number;
+  failed: number;
+  results: InspectAllGuidelinesItemResult[];
+}
+
 export interface DeleteRepoResponse {
   deleted: boolean;
 }
@@ -168,7 +188,7 @@ export interface ApiErrorResponse {
 }
 
 export interface SseStateChangedPayload {
-  entity: "repository" | "bot" | "routine" | "checker_run" | "task" | "system";
+  entity: "repository" | "category_policy" | "bot" | "routine" | "checker_run" | "task" | "system";
   action: "created" | "updated" | "deleted" | "recovered";
   id?: string;
   timestamp: string;

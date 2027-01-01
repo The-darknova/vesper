@@ -8,6 +8,7 @@ import type {
   AuditorValidationResult,
   BotRole,
   BotStatus,
+  CategoryPolicyConfig,
   CheckerQueueItem,
   CheckerRun,
   CheckerRunStatus,
@@ -26,6 +27,7 @@ import type {
   TaskStatus,
   WorkerExecutionResult,
 } from "../../shared/types.js";
+import { DEFAULT_CATEGORY_POLICIES } from "./seed.js";
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -1159,8 +1161,86 @@ export class ActivityEventsRepository {
   }
 }
 
+interface CategoryPolicyRow {
+  category: RepoCategory;
+  title: string;
+  instructions_json: string;
+  updated_at: string;
+}
+
+function mapCategoryPolicy(row: CategoryPolicyRow): CategoryPolicyConfig {
+  const raw = safeJsonParse<unknown>(row.instructions_json, []);
+  const instructions = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  return {
+    category: row.category,
+    title: row.title,
+    instructions,
+    updatedAt: row.updated_at,
+  };
+}
+
+export class CategoryPoliciesRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  list(): CategoryPolicyConfig[] {
+    const order = new Map<RepoCategory, number>([
+      ["maintainer", 0],
+      ["collaborator", 1],
+      ["contributor", 2],
+    ]);
+    const rows = this.db
+      .prepare("SELECT * FROM category_policies")
+      .all() as unknown as CategoryPolicyRow[];
+    return rows
+      .map(mapCategoryPolicy)
+      .sort((a, b) => (order.get(a.category) ?? 99) - (order.get(b.category) ?? 99));
+  }
+
+  getByCategory(category: RepoCategory): CategoryPolicyConfig | null {
+    const row = this.db
+      .prepare("SELECT * FROM category_policies WHERE category = ?")
+      .get(category) as CategoryPolicyRow | undefined;
+    return row ? mapCategoryPolicy(row) : null;
+  }
+
+  update(category: RepoCategory, instructions: string[]): CategoryPolicyConfig | null {
+    const existing = this.getByCategory(category);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE category_policies
+         SET instructions_json = ?,
+             updated_at = ?
+         WHERE category = ?`,
+      )
+      .run(JSON.stringify(instructions), now, category);
+    return this.getByCategory(category);
+  }
+
+  reset(category: RepoCategory): CategoryPolicyConfig | null {
+    const seed = DEFAULT_CATEGORY_POLICIES.find((item) => item.category === category);
+    if (!seed) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO category_policies (category, title, instructions_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(category) DO UPDATE SET
+           title = excluded.title,
+           instructions_json = excluded.instructions_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(seed.category, seed.title, JSON.stringify(seed.instructions), now);
+    return this.getByCategory(category);
+  }
+}
+
 export interface DbRepositories {
   repos: RepositoriesRepository;
+  categoryPolicies: CategoryPoliciesRepository;
   bots: AgentBotsRepository;
   routines: ScheduledRoutinesRepository;
   checkerRuns: CheckerRunsRepository;
@@ -1171,6 +1251,7 @@ export interface DbRepositories {
 export function createRepositories(db: DatabaseSync): DbRepositories {
   return {
     repos: new RepositoriesRepository(db),
+    categoryPolicies: new CategoryPoliciesRepository(db),
     bots: new AgentBotsRepository(db),
     routines: new ScheduledRoutinesRepository(db),
     checkerRuns: new CheckerRunsRepository(db),

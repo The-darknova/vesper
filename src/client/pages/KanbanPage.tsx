@@ -1407,6 +1407,13 @@ export function KanbanPage({
                   />
                 </div>
 
+                {selectedTask.status === "waiting_for_approval" &&
+                  selectedTask.workerResult?.success === false && (
+                    <div className="text-[11px] font-mono text-amber-200">
+                      Worker failed: retry execution before publishing.
+                    </div>
+                  )}
+
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
@@ -1441,11 +1448,6 @@ export function KanbanPage({
                         selectedTask.auditorResult?.passed === false;
                       return (
                         <>
-                          {workerFailed && (
-                            <span className="mr-auto text-[11px] font-mono text-amber-200">
-                              Worker failed: retry execution before publishing.
-                            </span>
-                          )}
                           {canRetry && (
                             <button
                               type="button"

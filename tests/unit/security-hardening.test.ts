@@ -1203,6 +1203,35 @@ describe("Security Hardening & Production Audit Regressions", () => {
     expect(statusErrRes.errorMessage).toContain("Quota exhausted");
   });
 
+  it("audit fix: agy envelope unwrapping preserves prose summary when fenced JSON omits summary", async () => {
+    const cliRunner = new NodeAgentCliRunner({
+      runner: {
+        async runCommand(bin, args) {
+          return {
+            command: bin,
+            args,
+            exitCode: 0,
+            stdout: JSON.stringify({
+              conversation_id: "conv-123",
+              status: "SUCCESS",
+              response: 'Assessment text.\n```json\n{"draftPayload":{"body":"hello"}}\n```',
+            }),
+            stderr: "",
+            durationMs: 1,
+            timedOut: false,
+          };
+        },
+      },
+    });
+
+    const res = await cliRunner.run({ provider: "agy", prompt: "Assess issue" });
+    expect(res.exitCode).toBe(0);
+    expect(res.parsedJson).toEqual({
+      draftPayload: { body: "hello" },
+      summary: "Assessment text.",
+    });
+  });
+
   it("audit fix: worker failure skips auditor CLI, deduplicates findings, emits error telemetry, blocks publish, and supports retry", async () => {
     const {
       app,

@@ -144,7 +144,12 @@ function unwrapCliEnvelope(obj: Record<string, unknown>, depth: number): Record<
   if (innerText) {
     const extracted = extractStructuredJsonInternal(innerText, depth + 1);
     if (extracted) {
-      return extracted;
+      if (typeof extracted.summary === "string" && extracted.summary.trim().length > 0) {
+        return extracted;
+      }
+      const strippedProse = innerText.replace(/```[\s\S]*?```/g, "").trim();
+      const derivedSummary = strippedProse || innerText;
+      return { ...extracted, summary: derivedSummary };
     }
     return { summary: innerText };
   }

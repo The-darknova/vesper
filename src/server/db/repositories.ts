@@ -25,6 +25,7 @@ import type {
   TaskComment,
   TaskSourceType,
   TaskStatus,
+  TaskTurn,
   WorkerExecutionResult,
 } from "../../shared/types.js";
 import { DEFAULT_CATEGORY_POLICIES } from "./seed.js";
@@ -118,6 +119,7 @@ interface KanbanTaskRow {
   auditor_result_json: string | null;
   blocking_reasons_json: string;
   comments_json: string;
+  turns_json?: string;
   published_url: string | null;
   revision: number;
   created_at: string;
@@ -226,6 +228,7 @@ function mapKanbanTask(row: KanbanTaskRow): KanbanTask {
     auditorResult: safeJsonParse<AuditorValidationResult | null>(row.auditor_result_json, null),
     blockingReasons: safeJsonParse<string[]>(row.blocking_reasons_json, []),
     comments: safeJsonParse<TaskComment[]>(row.comments_json, []),
+    turns: safeJsonParse<TaskTurn[]>(row.turns_json, []),
     publishedUrl: row.published_url ?? null,
     revision: row.revision,
     createdAt: row.created_at,
@@ -843,6 +846,7 @@ export interface CreateKanbanTaskInput {
   guidelinesChecked?: boolean;
   blockingReasons?: string[];
   comments?: TaskComment[];
+  turns?: TaskTurn[];
 }
 
 export interface UpdateKanbanTaskInput {
@@ -860,6 +864,7 @@ export interface UpdateKanbanTaskInput {
   auditorResult?: AuditorValidationResult | null;
   blockingReasons?: string[];
   comments?: TaskComment[];
+  turns?: TaskTurn[];
   publishedUrl?: string | null;
   revision?: number;
 }
@@ -951,8 +956,8 @@ export class KanbanTasksRepository {
           title, description, proposed_action, action_type, risk_tier, status,
           assigned_bot_id, auditor_bot_id, attribution_verified, guidelines_checked,
           worker_result_json, auditor_result_json, blocking_reasons_json, comments_json,
-          revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 1, ?, ?)`,
+          turns_json, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 1, ?, ?)`,
       )
       .run(
         id,
@@ -973,6 +978,7 @@ export class KanbanTasksRepository {
         input.guidelinesChecked ? 1 : 0,
         JSON.stringify(input.blockingReasons ?? []),
         JSON.stringify(input.comments ?? []),
+        JSON.stringify(input.turns ?? []),
         now,
         now,
       );
@@ -1005,6 +1011,7 @@ export class KanbanTasksRepository {
              auditor_result_json = ?,
              blocking_reasons_json = ?,
              comments_json = ?,
+             turns_json = ?,
              published_url = ?,
              revision = ?,
              updated_at = ?
@@ -1049,6 +1056,7 @@ export class KanbanTasksRepository {
             : null,
         JSON.stringify(patch.blockingReasons ?? existing.blockingReasons),
         JSON.stringify(patch.comments ?? existing.comments),
+        JSON.stringify(patch.turns ?? existing.turns),
         patch.publishedUrl !== undefined ? patch.publishedUrl : (existing.publishedUrl ?? null),
         patch.revision ?? existing.revision,
         now,
@@ -1110,6 +1118,44 @@ export class KanbanTasksRepository {
       }
       throw error;
     }
+  }
+
+  appendTurn(
+    id: string,
+    turn: Omit<TaskTurn, "id" | "turnNumber" | "createdAt"> & { createdAt?: string },
+  ): KanbanTask | null {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.getById(id);
+      if (!existing) {
+        this.db.exec("ROLLBACK;");
+        return null;
+      }
+
+      const nextTurn: TaskTurn = {
+        ...turn,
+        id: randomUUID(),
+        turnNumber: existing.turns.length + 1,
+        createdAt: turn.createdAt ?? new Date().toISOString(),
+      };
+      const updated = this.update(id, {
+        turns: [...existing.turns, nextTurn],
+      });
+      this.db.exec("COMMIT;");
+      return updated;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
+      throw error;
+    }
+  }
+
+  delete(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM kanban_tasks WHERE id = ?").run(id);
+    return result.changes > 0;
   }
 }
 

@@ -128,6 +128,7 @@ function validateDraftPatch(
 const VALID_TASK_STATUSES = new Set<TaskStatus>([
   "queued_for_approval",
   "replanning",
+  "queued_for_execution",
   "approved_dispatched",
   "auditing",
   "done",
@@ -377,6 +378,22 @@ export function createKanbanRoutes(deps: KanbanRouteDeps): Hono {
     try {
       const updated = await deps.pipeline.rejectTask(id, body.reason);
       return c.json(updated);
+    } catch (error) {
+      if (error instanceof TaskNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      if (error instanceof InvalidTaskTransitionError) {
+        return c.json({ error: error.message, code: "INVALID_TRANSITION" }, 409);
+      }
+      throw error;
+    }
+  });
+
+  router.delete("/tasks/:id", (c) => {
+    const id = c.req.param("id");
+    try {
+      const deleted = deps.pipeline.deleteTask(id);
+      return c.json({ deleted });
     } catch (error) {
       if (error instanceof TaskNotFoundError) {
         return c.json({ error: error.message }, 404);

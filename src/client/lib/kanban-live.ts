@@ -16,6 +16,8 @@ export function getTaskPhaseLabel(status: TaskStatus): string {
   switch (status) {
     case "approved_dispatched":
       return "Worker executing";
+    case "queued_for_execution":
+      return "Waiting for execution";
     case "auditing":
       return "Auditor verifying";
     case "replanning":

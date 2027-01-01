@@ -284,4 +284,10 @@ export const apiClient = {
       body: JSON.stringify(payload),
     });
   },
+
+  deleteTask(id: string): Promise<{ deleted: boolean }> {
+    return requestJson<{ deleted: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
 };

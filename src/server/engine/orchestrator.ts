@@ -7,7 +7,9 @@ import type {
   SubAgentReport,
   TaskActionType,
   TaskComment,
+  TaskTurn,
 } from "../../shared/types.js";
+import { cleanAgentSummary } from "../adapters/agent-cli.js";
 import type { DbRepositories } from "../db/repositories.js";
 import { DEFAULT_BOT_ROLE_PROMPTS } from "../db/seed.js";
 import { computeRiskTierForAction } from "../policy/category-rules.js";
@@ -87,6 +89,18 @@ export class OrchestratorEngine {
 
       const preferredRole = roleForActionType(report.actionType);
       const assignedBot = this.repos.bots.getByRole(preferredRole);
+      const initialTurn: TaskTurn = {
+        id: randomUUID(),
+        turnNumber: 1,
+        phase: "checker",
+        botId: report.botId || assignedBot?.id || null,
+        botName: report.botName || "Atlas-Checker",
+        status: "info",
+        summary: cleanAgentSummary(report.proposedAction || report.description),
+        details: report.description !== report.proposedAction ? report.description : undefined,
+        durationMs: 0,
+        createdAt: new Date().toISOString(),
+      };
 
       const created = this.repos.tasks.create({
         repoId: report.repoId,
@@ -104,6 +118,7 @@ export class OrchestratorEngine {
         auditorBotId: auditorBot?.id ?? null,
         attributionVerified: report.attributionVerified,
         guidelinesChecked: report.guidelinesChecked,
+        turns: [initialTurn],
       });
 
       createdTasks.push(created);
@@ -286,6 +301,22 @@ export class OrchestratorEngine {
         createdAt: new Date().toISOString(),
       };
 
+      const durationMs = Date.now() - startTime;
+      const replanTurn: TaskTurn = {
+        id: randomUUID(),
+        turnNumber: replanningTask.turns.length + 1,
+        phase: "replan",
+        botId: orchestratorBot?.id ?? null,
+        botName: orchestratorBot?.name ?? "Orchestrator",
+        provider: orchestratorBot?.cliProvider,
+        model: orchestratorBot?.model || undefined,
+        status: "info",
+        summary: cleanAgentSummary(orchestratorReply),
+        details: `User feedback: ${trimmedComment}`,
+        durationMs,
+        createdAt: new Date().toISOString(),
+      };
+
       const updated = this.repos.tasks.update(taskId, {
         title: nextTitle,
         proposedAction: nextProposedAction,
@@ -299,6 +330,7 @@ export class OrchestratorEngine {
         auditorResult: null,
         blockingReasons: [],
         comments: [...replanningTask.comments, orchestratorComment],
+        turns: [...replanningTask.turns, replanTurn],
         revision: nextRevision,
       });
 
@@ -306,7 +338,6 @@ export class OrchestratorEngine {
         throw new TaskNotFoundError(taskId);
       }
 
-      const durationMs = Date.now() - startTime;
       this.telemetry.emitActivity({
         botId: orchestratorBot?.id ?? null,
         repoId: updated.repoId,

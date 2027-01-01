@@ -15,6 +15,7 @@ import type {
   WorkerExecutionResult,
 } from "../../shared/types.js";
 import { parseRepoUrl, validateBranchName } from "../../shared/validation.js";
+import { cleanAgentSummary } from "../adapters/agent-cli.js";
 import {
   isManagedRepoPath,
   resolveRepoCheckoutPath,
@@ -205,9 +206,22 @@ function buildDefaultDraftPayload(
   }
 }
 
+function resolveMaxConcurrentTasks(): number {
+  const raw = process.env.VESPER_MAX_CONCURRENT_TASKS?.trim();
+  if (!raw) return 2;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 2;
+  return Math.min(16, parsed);
+}
+
 export class ExecutionPipeline {
   private readonly workspacesRoot: string;
   private readonly inFlightFinalTaskRepos = new Map<string, string>();
+  private readonly activeTaskIds = new Set<string>();
+  private readonly activeRepoIds = new Set<string>();
+  private readonly activeBotIds = new Set<string>();
+  private readonly pendingQueue: Array<{ taskId: string; mode: "approve" | "retry" }> = [];
+  private readonly maxConcurrentTasks: number;
   private readonly repoLocks: RepoLockManager;
   private readonly jobs: ExecutionJobRegistry;
 
@@ -221,10 +235,97 @@ export class ExecutionPipeline {
     workspacesRoot?: string,
     repoLocks?: RepoLockManager,
     jobs?: ExecutionJobRegistry,
+    maxConcurrentTasks?: number,
   ) {
     this.workspacesRoot = resolveReposDir(workspacesRoot);
     this.repoLocks = repoLocks ?? new RepoLockManager();
     this.jobs = jobs ?? new ExecutionJobRegistry();
+    this.maxConcurrentTasks = maxConcurrentTasks ?? resolveMaxConcurrentTasks();
+  }
+
+  private canStartTaskNow(task: KanbanTask): boolean {
+    if (this.activeTaskIds.size >= this.maxConcurrentTasks) return false;
+    if (this.activeRepoIds.has(task.repoId)) return false;
+    if (task.assignedBotId && this.activeBotIds.has(task.assignedBotId)) return false;
+    return true;
+  }
+
+  private claimActiveSlot(task: KanbanTask): void {
+    this.activeTaskIds.add(task.id);
+    this.activeRepoIds.add(task.repoId);
+    if (task.assignedBotId) {
+      this.activeBotIds.add(task.assignedBotId);
+    }
+  }
+
+  private releaseActiveSlot(task: KanbanTask): void {
+    this.activeTaskIds.delete(task.id);
+    this.activeRepoIds.delete(task.repoId);
+    if (task.assignedBotId) {
+      this.activeBotIds.delete(task.assignedBotId);
+    }
+  }
+
+  private removeFromPendingQueue(taskId: string): void {
+    const idx = this.pendingQueue.findIndex((item) => item.taskId === taskId);
+    if (idx >= 0) {
+      this.pendingQueue.splice(idx, 1);
+    }
+  }
+
+  private drainExecutionQueue(): void {
+    let i = 0;
+    while (i < this.pendingQueue.length && this.activeTaskIds.size < this.maxConcurrentTasks) {
+      const entry = this.pendingQueue[i];
+      if (!entry) break;
+      const task = this.repos.tasks.getById(entry.taskId);
+      if (!task || task.status !== "queued_for_execution") {
+        this.pendingQueue.splice(i, 1);
+        continue;
+      }
+      if (!this.canStartTaskNow(task)) {
+        i += 1;
+        continue;
+      }
+      const repo = this.repos.repos.getById(task.repoId);
+      if (!repo) {
+        this.pendingQueue.splice(i, 1);
+        this.repos.tasks.transitionStatus(task.id, ["queued_for_execution"], {
+          status: "waiting_for_approval",
+          blockingReasons: appendUniqueReason(
+            task.blockingReasons,
+            `Repository not found for queued task: ${task.repoId}`,
+          ),
+        });
+        this.telemetry.emitStateChanged("task", "updated", task.id);
+        continue;
+      }
+
+      const dispatched = this.repos.tasks.transitionStatus(task.id, ["queued_for_execution"], {
+        status: "approved_dispatched",
+      });
+      this.pendingQueue.splice(i, 1);
+      if (!dispatched) {
+        continue;
+      }
+
+      const controller = this.jobs.register(`task:${dispatched.id}`);
+      this.claimActiveSlot(dispatched);
+      this.telemetry.emitActivity({
+        botId: dispatched.assignedBotId,
+        repoId: dispatched.repoId,
+        taskId: dispatched.id,
+        eventType: "task_dequeued",
+        status: "info",
+        message: `Started queued task "${dispatched.title}" from Waiting for Execution.`,
+      });
+      this.telemetry.emitStateChanged("task", "updated", dispatched.id);
+
+      void this.executeDispatchedTask(dispatched, repo, controller).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`Async queued task execution failed for ${dispatched.id}: ${msg}\n`);
+      });
+    }
   }
 
   hasInFlightFinalForRepo(repoId: string): boolean {
@@ -269,6 +370,7 @@ export class ExecutionPipeline {
     }
 
     const controller = this.jobs.register(`task:${dispatched.id}`);
+    this.claimActiveSlot(dispatched);
     this.telemetry.emitActivity({
       botId: dispatched.assignedBotId,
       repoId: dispatched.repoId,
@@ -288,12 +390,68 @@ export class ExecutionPipeline {
   }
 
   startApproveAsync(taskId: string): KanbanTask {
-    const { task, repo, controller } = this.dispatchTask(taskId);
-    void this.executeDispatchedTask(task, repo, controller).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`Async task execution failed for ${task.id}: ${msg}\n`);
+    const initialTask = this.repos.tasks.getById(taskId);
+    if (!initialTask) {
+      throw new TaskNotFoundError(taskId);
+    }
+    if (initialTask.status !== "queued_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot approve task ${taskId} from status '${initialTask.status}'. Expected 'queued_for_approval'.`,
+      );
+    }
+    const repo = this.repos.repos.getById(initialTask.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${initialTask.repoId}`);
+    }
+
+    if (this.canStartTaskNow(initialTask)) {
+      const dispatched = this.repos.tasks.transitionStatus(taskId, ["queued_for_approval"], {
+        status: "approved_dispatched",
+      });
+      if (!dispatched) {
+        throw new InvalidTaskTransitionError(
+          `Cannot approve task ${taskId} because its status changed concurrently.`,
+        );
+      }
+      const controller = this.jobs.register(`task:${dispatched.id}`);
+      this.claimActiveSlot(dispatched);
+      this.telemetry.emitActivity({
+        botId: dispatched.assignedBotId,
+        repoId: dispatched.repoId,
+        taskId: dispatched.id,
+        eventType: "task_approved",
+        status: "info",
+        message: `Approved "${dispatched.title}" for worker execution.`,
+      });
+      this.telemetry.emitStateChanged("task", "updated", dispatched.id);
+
+      void this.executeDispatchedTask(dispatched, repo, controller).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`Async task execution failed for ${dispatched.id}: ${msg}\n`);
+      });
+      return dispatched;
+    }
+
+    const queued = this.repos.tasks.transitionStatus(taskId, ["queued_for_approval"], {
+      status: "queued_for_execution",
     });
-    return task;
+    if (!queued) {
+      throw new InvalidTaskTransitionError(
+        `Cannot approve task ${taskId} because its status changed concurrently.`,
+      );
+    }
+    this.pendingQueue.push({ taskId: queued.id, mode: "approve" });
+    this.telemetry.emitActivity({
+      botId: queued.assignedBotId,
+      repoId: queued.repoId,
+      taskId: queued.id,
+      eventType: "task_queued_for_execution",
+      status: "info",
+      message: `Approved "${queued.title}" and placed in Waiting for Execution (queue position #${this.pendingQueue.length}).`,
+      metadata: { queuePosition: this.pendingQueue.length },
+    });
+    this.telemetry.emitStateChanged("task", "updated", queued.id);
+    return queued;
   }
 
   private prepareRetryTask(taskId: string): {
@@ -333,6 +491,7 @@ export class ExecutionPipeline {
     }
 
     const controller = this.jobs.register(`task:${dispatched.id}`);
+    this.claimActiveSlot(dispatched);
     this.telemetry.emitActivity({
       botId: dispatched.assignedBotId,
       repoId: dispatched.repoId,
@@ -352,18 +511,144 @@ export class ExecutionPipeline {
   }
 
   startRetryAsync(taskId: string): KanbanTask {
-    const { task, repo, controller } = this.prepareRetryTask(taskId);
-    void this.executeDispatchedTask(task, repo, controller).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`Async task retry failed for ${task.id}: ${msg}\n`);
+    if (this.inFlightFinalTaskRepos.has(taskId)) {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} while final execution is in progress.`,
+      );
+    }
+    const initialTask = this.repos.tasks.getById(taskId);
+    if (!initialTask) {
+      throw new TaskNotFoundError(taskId);
+    }
+    if (initialTask.status !== "waiting_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} from status '${initialTask.status}'. Expected 'waiting_for_approval'.`,
+      );
+    }
+    const repo = this.repos.repos.getById(initialTask.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${initialTask.repoId}`);
+    }
+
+    if (this.canStartTaskNow(initialTask)) {
+      const dispatched = this.repos.tasks.transitionStatus(taskId, ["waiting_for_approval"], {
+        status: "approved_dispatched",
+        workerResult: null,
+        auditorResult: null,
+        blockingReasons: [],
+      });
+      if (!dispatched) {
+        throw new InvalidTaskTransitionError(
+          `Cannot retry task ${taskId} because its status changed concurrently.`,
+        );
+      }
+      const controller = this.jobs.register(`task:${dispatched.id}`);
+      this.claimActiveSlot(dispatched);
+      this.telemetry.emitActivity({
+        botId: dispatched.assignedBotId,
+        repoId: dispatched.repoId,
+        taskId: dispatched.id,
+        eventType: "task_retried",
+        status: "info",
+        message: `Retrying "${dispatched.title}" from clean worker and auditor state.`,
+      });
+      this.telemetry.emitStateChanged("task", "updated", dispatched.id);
+
+      void this.executeDispatchedTask(dispatched, repo, controller).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`Async task retry failed for ${dispatched.id}: ${msg}\n`);
+      });
+      return dispatched;
+    }
+
+    const queued = this.repos.tasks.transitionStatus(taskId, ["waiting_for_approval"], {
+      status: "queued_for_execution",
+      workerResult: null,
+      auditorResult: null,
+      blockingReasons: [],
     });
-    return task;
+    if (!queued) {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} because its status changed concurrently.`,
+      );
+    }
+    this.pendingQueue.push({ taskId: queued.id, mode: "retry" });
+    this.telemetry.emitActivity({
+      botId: queued.assignedBotId,
+      repoId: queued.repoId,
+      taskId: queued.id,
+      eventType: "task_queued_for_execution",
+      status: "info",
+      message: `Queued retry for "${queued.title}" in Waiting for Execution (queue position #${this.pendingQueue.length}).`,
+      metadata: { queuePosition: this.pendingQueue.length, retry: true },
+    });
+    this.telemetry.emitStateChanged("task", "updated", queued.id);
+    return queued;
+  }
+
+  deleteTask(taskId: string): boolean {
+    if (this.inFlightFinalTaskRepos.has(taskId)) {
+      throw new InvalidTaskTransitionError(
+        `Cannot delete task ${taskId} while final execution is in progress.`,
+      );
+    }
+    const existing = this.repos.tasks.getById(taskId);
+    if (!existing) {
+      throw new TaskNotFoundError(taskId);
+    }
+    if (
+      existing.status === "approved_dispatched" ||
+      existing.status === "auditing" ||
+      existing.status === "replanning"
+    ) {
+      throw new InvalidTaskTransitionError(
+        `Cannot delete task ${taskId} while it is actively running ('${existing.status}'). Cancel execution first.`,
+      );
+    }
+    if (existing.status === "queued_for_execution") {
+      this.removeFromPendingQueue(taskId);
+    }
+    const deleted = this.repos.tasks.delete(taskId);
+    if (!deleted) {
+      throw new TaskNotFoundError(taskId);
+    }
+    this.telemetry.emitActivity({
+      botId: existing.assignedBotId,
+      repoId: existing.repoId,
+      eventType: "task_deleted",
+      status: "info",
+      message: `Deleted Kanban card "${existing.title}".`,
+      metadata: { taskId, previousStatus: existing.status },
+    });
+    this.telemetry.emitStateChanged("task", "deleted", taskId);
+    return true;
   }
 
   cancelTask(taskId: string): KanbanTask {
     const existing = this.repos.tasks.getById(taskId);
     if (!existing) {
       throw new TaskNotFoundError(taskId);
+    }
+    if (existing.status === "queued_for_execution") {
+      this.removeFromPendingQueue(taskId);
+      const updated = this.repos.tasks.transitionStatus(taskId, ["queued_for_execution"], {
+        status: "queued_for_approval",
+      });
+      if (!updated) {
+        throw new InvalidTaskTransitionError(
+          `Cannot cancel queued task ${taskId} because its status changed concurrently.`,
+        );
+      }
+      this.telemetry.emitActivity({
+        botId: existing.assignedBotId,
+        repoId: existing.repoId,
+        taskId,
+        eventType: "task_cancelled",
+        status: "warning",
+        message: `Removed "${existing.title}" from Waiting for Execution queue.`,
+      });
+      this.telemetry.emitStateChanged("task", "updated", taskId);
+      return updated;
     }
     // Unexecuted tasks return to queued_for_approval so they cannot bypass worker/auditor gates.
     const nextStatus = existing.workerResult ? "waiting_for_approval" : "queued_for_approval";
@@ -380,6 +665,7 @@ export class ExecutionPipeline {
       );
     }
     this.jobs.cancel(`task:${taskId}`);
+    this.releaseActiveSlot(existing);
     for (const botId of [existing.assignedBotId, existing.auditorBotId]) {
       if (!botId) continue;
       const bot = this.repos.bots.getById(botId);
@@ -397,6 +683,7 @@ export class ExecutionPipeline {
       message: `Cancelled execution of "${existing.title}".`,
     });
     this.telemetry.emitStateChanged("task", "updated", taskId);
+    this.drainExecutionQueue();
     return updated;
   }
 
@@ -531,6 +818,16 @@ export class ExecutionPipeline {
             this.repos.tasks.getById(task.id) ??
             task;
 
+          const blockedWithTurn =
+            this.repos.tasks.appendTurn(task.id, {
+              phase: "policy_guard",
+              botId: null,
+              botName: "Policy Guard",
+              status: "warning",
+              summary: reason,
+              durationMs: 0,
+            }) ?? blockedTask;
+
           this.telemetry.emitActivity({
             botId: task.assignedBotId,
             repoId: task.repoId,
@@ -545,7 +842,7 @@ export class ExecutionPipeline {
             },
           });
           this.telemetry.emitStateChanged("task", "updated", task.id);
-          return blockedTask;
+          return blockedWithTurn;
         }
 
         task =
@@ -568,6 +865,22 @@ export class ExecutionPipeline {
         return this.repos.tasks.getById(task.id) ?? task;
       }
       task = auditingTask;
+      const workerBotRecord = this.repos.bots.getById(workerResult.botId);
+      this.repos.tasks.appendTurn(task.id, {
+        phase: "worker",
+        botId: workerResult.botId,
+        botName: workerResult.botName,
+        provider: workerBotRecord?.cliProvider,
+        model: workerBotRecord?.model || undefined,
+        status: !workerResult.success
+          ? "error"
+          : workerResult.checksPassed && !workerResult.hasMergeConflicts
+            ? "success"
+            : "warning",
+        summary: cleanAgentSummary(workerResult.summary),
+        details: workerResult.checkOutput ? workerResult.checkOutput.slice(0, 1000) : undefined,
+        durationMs: workerResult.durationMs,
+      });
       this.telemetry.emitStateChanged("task", "updated", task.id);
 
       const auditorResult = await this.runAuditorPhase(task, repo, workerResult, signal);
@@ -582,6 +895,18 @@ export class ExecutionPipeline {
         return this.repos.tasks.getById(task.id) ?? task;
       }
       task = auditedTask;
+      const auditorBotRecord = this.repos.bots.getById(auditorResult.auditorBotId);
+      this.repos.tasks.appendTurn(task.id, {
+        phase: "auditor",
+        botId: auditorResult.auditorBotId,
+        botName: auditorResult.auditorBotName,
+        provider: auditorBotRecord?.cliProvider,
+        model: auditorBotRecord?.model || undefined,
+        status: auditorResult.passed ? "success" : "warning",
+        summary: cleanAgentSummary(auditorResult.summary),
+        findings: auditorResult.findings,
+        durationMs: auditorResult.durationMs,
+      });
 
       const gate = evaluateRiskGate(task, workerResult, auditorResult, repo.category);
       const repoSlug = `${repo.owner}/${repo.name}`;
@@ -620,6 +945,16 @@ export class ExecutionPipeline {
               }) ??
               this.repos.tasks.getById(task.id) ??
               task;
+            const doneWithTurn =
+              this.repos.tasks.appendTurn(task.id, {
+                phase: "publish",
+                botId: task.auditorBotId,
+                botName: "Publisher",
+                status: "success",
+                summary: `Merged PR #${prNumber} on ${repoSlug}: ${mergeResult.message}`,
+                details: `https://github.com/${repoSlug}/pull/${prNumber}`,
+                durationMs: workerResult.durationMs + auditorResult.durationMs,
+              }) ?? doneTask;
 
             this.telemetry.emitActivity({
               botId: task.auditorBotId,
@@ -631,7 +966,7 @@ export class ExecutionPipeline {
               durationMs: workerResult.durationMs + auditorResult.durationMs,
             });
             this.telemetry.emitStateChanged("task", "updated", task.id);
-            return doneTask;
+            return doneWithTurn;
           }
 
           const waitingReasons = appendUniqueReason(
@@ -645,6 +980,15 @@ export class ExecutionPipeline {
             }) ??
             this.repos.tasks.getById(task.id) ??
             task;
+          const waitingWithTurn =
+            this.repos.tasks.appendTurn(task.id, {
+              phase: "publish",
+              botId: task.auditorBotId,
+              botName: "Publisher",
+              status: "warning",
+              summary: `PR #${prNumber} merge did not complete: ${mergeResult.message}`,
+              durationMs: workerResult.durationMs + auditorResult.durationMs,
+            }) ?? waitingTask;
 
           this.telemetry.emitActivity({
             botId: task.auditorBotId,
@@ -655,7 +999,7 @@ export class ExecutionPipeline {
             message: `PR #${prNumber} merge did not complete: ${mergeResult.message}`,
           });
           this.telemetry.emitStateChanged("task", "updated", task.id);
-          return waitingTask;
+          return waitingWithTurn;
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error);
           const waitingReasons = appendUniqueReason(gate.blockingReasons, `MERGE_ERROR: ${errMsg}`);
@@ -666,6 +1010,15 @@ export class ExecutionPipeline {
             }) ??
             this.repos.tasks.getById(task.id) ??
             task;
+          const waitingWithTurn =
+            this.repos.tasks.appendTurn(task.id, {
+              phase: "publish",
+              botId: task.auditorBotId,
+              botName: "Publisher",
+              status: "error",
+              summary: `PR #${prNumber} merge threw error: ${errMsg}`,
+              durationMs: workerResult.durationMs + auditorResult.durationMs,
+            }) ?? waitingTask;
 
           this.telemetry.emitActivity({
             botId: task.auditorBotId,
@@ -676,7 +1029,7 @@ export class ExecutionPipeline {
             message: `PR #${prNumber} merge threw error: ${errMsg}`,
           });
           this.telemetry.emitStateChanged("task", "updated", task.id);
-          return waitingTask;
+          return waitingWithTurn;
         }
       }
 
@@ -734,6 +1087,8 @@ export class ExecutionPipeline {
       }
     } finally {
       this.jobs.clear(jobKey, controller);
+      this.releaseActiveSlot(initialTask);
+      this.drainExecutionQueue();
     }
   }
 
@@ -832,6 +1187,16 @@ export class ExecutionPipeline {
             publishedUrl,
             ...(task.actionType === "claim_or_attribution" ? { attributionVerified: true } : {}),
           }) ?? task;
+        const doneWithTurn =
+          this.repos.tasks.appendTurn(task.id, {
+            phase: "publish",
+            botId: task.assignedBotId,
+            botName: "Publisher",
+            status: "success",
+            summary: `Published final action (${payload?.kind ?? task.actionType}).`,
+            details: publishedUrl ?? undefined,
+            durationMs: Date.now() - startTime,
+          }) ?? doneTask;
 
         this.telemetry.emitActivity({
           botId: task.assignedBotId,
@@ -839,12 +1204,12 @@ export class ExecutionPipeline {
           taskId: task.id,
           eventType: "task_final_executed",
           status: "success",
-          message: `Published final action (${payload?.kind ?? task.actionType}) for "${doneTask.title}".`,
+          message: `Published final action (${payload?.kind ?? task.actionType}) for "${doneWithTurn.title}".`,
           durationMs: Date.now() - startTime,
           metadata: { kind: payload?.kind ?? task.actionType },
         });
         this.telemetry.emitStateChanged("task", "updated", task.id);
-        return doneTask;
+        return doneWithTurn;
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         const updated =
@@ -855,6 +1220,15 @@ export class ExecutionPipeline {
               `FINAL_EXECUTION_FAILED: ${errorMessage}`,
             ),
           }) ?? task;
+        const updatedWithTurn =
+          this.repos.tasks.appendTurn(task.id, {
+            phase: "publish",
+            botId: task.assignedBotId,
+            botName: "Publisher",
+            status: "error",
+            summary: `Final execution failed: ${errorMessage}`,
+            durationMs: Date.now() - startTime,
+          }) ?? updated;
 
         this.telemetry.emitActivity({
           botId: task.assignedBotId,
@@ -866,7 +1240,7 @@ export class ExecutionPipeline {
           durationMs: Date.now() - startTime,
         });
         this.telemetry.emitStateChanged("task", "updated", task.id);
-        return updated;
+        return updatedWithTurn;
       }
     } finally {
       this.inFlightFinalTaskRepos.delete(taskId);
@@ -1126,8 +1500,8 @@ export class ExecutionPipeline {
           gitError ??
           cliError ??
           (typeof cliParsed?.summary === "string" && cliParsed.summary.trim()
-            ? cliParsed.summary.trim()
-            : cliStdout.trim() || `Executed ${task.actionType} via ${botName}.`);
+            ? cleanAgentSummary(cliParsed.summary.trim())
+            : cleanAgentSummary(cliStdout.trim()) || `Executed ${task.actionType} via ${botName}.`);
 
         const durationMs = Date.now() - startTime;
         const result: WorkerExecutionResult = {

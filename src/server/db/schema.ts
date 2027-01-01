@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS kanban_tasks (
     status IN (
       'queued_for_approval',
       'replanning',
+      'queued_for_execution',
       'approved_dispatched',
       'auditing',
       'done',
@@ -118,6 +119,7 @@ CREATE TABLE IF NOT EXISTS kanban_tasks (
   auditor_result_json TEXT,
   blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
   comments_json TEXT NOT NULL DEFAULT '[]',
+  turns_json TEXT NOT NULL DEFAULT '[]',
   published_url TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,

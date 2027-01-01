@@ -114,7 +114,10 @@ export class TelemetryService {
     const errorBotsCount = bots.filter((bot) => bot.status === "error").length;
 
     const queuedApprovalCount = tasks.filter(
-      (task) => task.status === "queued_for_approval" || task.status === "replanning",
+      (task) =>
+        task.status === "queued_for_approval" ||
+        task.status === "replanning" ||
+        task.status === "queued_for_execution",
     ).length;
     const waitingApprovalCount = tasks.filter(
       (task) => task.status === "waiting_for_approval",

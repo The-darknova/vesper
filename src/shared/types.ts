@@ -42,11 +42,31 @@ export type RiskTier = "safe_internal" | "safe_validated_merge" | "external_publ
 export type TaskStatus =
   | "queued_for_approval"
   | "replanning"
+  | "queued_for_execution"
   | "approved_dispatched"
   | "auditing"
   | "done"
   | "waiting_for_approval"
   | "rejected";
+
+export type TaskTurnPhase =
+  "checker" | "replan" | "policy_guard" | "worker" | "auditor" | "publish" | "system";
+
+export interface TaskTurn {
+  id: string;
+  turnNumber: number;
+  phase: TaskTurnPhase;
+  botId: string | null;
+  botName: string;
+  provider?: CliProvider;
+  model?: string;
+  status: ActivityEventStatus;
+  summary: string;
+  details?: string;
+  findings?: string[];
+  durationMs: number;
+  createdAt: string;
+}
 
 export type ActivityEventStatus = "info" | "running" | "success" | "warning" | "error";
 
@@ -234,6 +254,7 @@ export interface KanbanTask {
   auditorResult: AuditorValidationResult | null;
   blockingReasons: string[];
   comments: TaskComment[];
+  turns: TaskTurn[];
   publishedUrl?: string | null;
   revision: number;
   createdAt: string;

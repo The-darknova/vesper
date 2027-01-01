@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Table2,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import type {
   RepoCategory,
   Repository,
   TaskStatus,
+  TaskTurn,
 } from "../../shared/types.js";
 import { toSafeHttpUrl } from "../../shared/validation.js";
 import {
@@ -80,6 +82,13 @@ const KANBAN_COLUMNS: KanbanColumnDef[] = [
     barClass: "bg-sky-400",
   },
   {
+    id: "queued_execution",
+    title: "Waiting for Execution",
+    statuses: ["queued_for_execution"],
+    dotClass: "bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.65)]",
+    barClass: "bg-cyan-400",
+  },
+  {
     id: "executing",
     title: "In Execution / Auditing",
     statuses: ["approved_dispatched", "auditing"],
@@ -109,11 +118,70 @@ const KANBAN_COLUMNS: KanbanColumnDef[] = [
   },
 ];
 
+function unwrapDisplaySummary(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    for (const key of ["summary", "response", "result", "output", "text", "content"]) {
+      const val = parsed[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+  } catch {
+    // Keep raw text when not valid JSON.
+  }
+  return trimmed;
+}
+
+function resolveDisplayTurns(task: KanbanTask): TaskTurn[] {
+  if (Array.isArray(task.turns) && task.turns.length > 0) {
+    return task.turns.map((turn) => ({
+      ...turn,
+      summary: unwrapDisplaySummary(turn.summary),
+    }));
+  }
+  const fallback: TaskTurn[] = [];
+  if (task.workerResult) {
+    fallback.push({
+      id: `legacy-worker-${task.id}`,
+      turnNumber: fallback.length + 1,
+      phase: "worker",
+      botId: task.workerResult.botId,
+      botName: task.workerResult.botName,
+      status: task.workerResult.success
+        ? task.workerResult.checksPassed
+          ? "success"
+          : "warning"
+        : "error",
+      summary: unwrapDisplaySummary(task.workerResult.summary),
+      details: task.workerResult.checkOutput || undefined,
+      durationMs: task.workerResult.durationMs,
+      createdAt: task.workerResult.executedAt,
+    });
+  }
+  if (task.auditorResult) {
+    fallback.push({
+      id: `legacy-auditor-${task.id}`,
+      turnNumber: fallback.length + 1,
+      phase: "auditor",
+      botId: task.auditorResult.auditorBotId,
+      botName: task.auditorResult.auditorBotName,
+      status: task.auditorResult.passed ? "success" : "warning",
+      summary: unwrapDisplaySummary(task.auditorResult.summary),
+      findings: task.auditorResult.findings,
+      durationMs: task.auditorResult.durationMs,
+      createdAt: task.auditorResult.auditedAt,
+    });
+  }
+  return fallback;
+}
+
 function cardAccentBarClass(task: KanbanTask): string {
   if (task.blockingReasons.length > 0) return "bg-rose-400";
   if (task.status === "done") return "bg-emerald-400";
   if (task.status === "waiting_for_approval") return "bg-amber-400";
   if (task.status === "rejected") return "bg-rose-400";
+  if (task.status === "queued_for_execution") return "bg-cyan-400";
   if (task.status === "approved_dispatched" || task.status === "auditing") return "bg-[#9B8CFF]";
   return "bg-sky-400";
 }
@@ -139,12 +207,21 @@ export function KanbanPage({
   const [error, setError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<
-    "replan" | "approve" | "retry" | "approve-final" | "reject" | "cancel" | "save-draft" | null
+    | "replan"
+    | "approve"
+    | "retry"
+    | "approve-final"
+    | "reject"
+    | "cancel"
+    | "save-draft"
+    | "delete"
+    | null
   >(null);
   const actionBusy = busyAction !== null;
 
   const [replanComment, setReplanComment] = useState("");
   const [rejectReason, setRejectReason] = useState("");
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [editingDraft, setEditingDraft] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftBody, setDraftBody] = useState("");
@@ -271,6 +348,7 @@ export function KanbanPage({
     setDraftCommitMessage("");
     setReplanComment("");
     setRejectReason("");
+    setConfirmingDelete(false);
     setModalError(null);
   }, []);
 
@@ -432,6 +510,22 @@ export function KanbanPage({
       onMutated();
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "Failed to reject task.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    setBusyAction("delete");
+    setModalError(null);
+    try {
+      await apiClient.deleteTask(taskId);
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      closeModal();
+      await loadBoard();
+      onMutated();
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : "Failed to delete card.");
     } finally {
       setBusyAction(null);
     }
@@ -653,9 +747,9 @@ export function KanbanPage({
         </div>
       )}
 
-      {/* Kanban Board View (Image 4 inspired) */}
+      {/* Kanban Board View (6 columns including Waiting for Execution) */}
       {viewMode === "kanban" && (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 items-start">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3 items-start">
           {KANBAN_COLUMNS.map((col) => {
             const colTasks = tasks.filter((t) => col.statuses.includes(t.status));
             const isExecutingActive = col.id === "executing" && colTasks.length > 0;
@@ -1101,6 +1195,67 @@ export function KanbanPage({
                 </span>
               </div>
 
+              {/* Real Per-Turn Agent Summaries Timeline */}
+              {(() => {
+                const displayTurns = resolveDisplayTurns(selectedTask);
+                if (displayTurns.length === 0) return null;
+                return (
+                  <section
+                    data-testid="task-turns-section"
+                    className="rounded-2xl bento-card p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-[11px] font-mono uppercase tracking-wider text-zinc-300">
+                        Agent Turn Summaries ({displayTurns.length})
+                      </h2>
+                    </div>
+                    <ol className="space-y-2.5">
+                      {displayTurns.map((turn) => (
+                        <li
+                          key={turn.id}
+                          data-testid={`task-turn-${turn.turnNumber}`}
+                          className="rounded-xl border border-white/[0.07] bg-[#0B0C10]/90 p-3 space-y-1.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full border border-white/10 bg-[#171920] px-2 py-0.5 text-[10px] font-mono text-zinc-300 tabular-nums">
+                                Turn #{turn.turnNumber}
+                              </span>
+                              <span className="rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-2 py-0.5 text-[10px] font-mono uppercase text-[#DAD3FF]">
+                                {turn.phase}
+                              </span>
+                              <span className="font-semibold text-white">{turn.botName}</span>
+                              {turn.provider && (
+                                <span className="font-mono text-[10px] text-zinc-500">
+                                  {turn.provider}
+                                  {turn.model ? ` / ${turn.model}` : ""}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 text-[10px] font-mono text-zinc-500 tabular-nums">
+                              {turn.durationMs > 0 && (
+                                <span>{formatDurationMs(turn.durationMs)}</span>
+                              )}
+                              <span>{formatTimestamp(turn.createdAt)}</span>
+                            </div>
+                          </div>
+                          <p className="text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                            {turn.summary}
+                          </p>
+                          {turn.findings && turn.findings.length > 0 && (
+                            <ul className="list-disc pl-5 space-y-0.5 text-[11px] text-amber-200">
+                              {Array.from(new Set(turn.findings)).map((finding) => (
+                                <li key={finding}>{finding}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </section>
+                );
+              })()}
+
               {/* Worker Execution Result */}
               {selectedTask.workerResult && (
                 <section
@@ -1385,6 +1540,98 @@ export function KanbanPage({
                 );
               })()}
 
+            {/* Sticky Queue Controls Footer when Waiting for Execution */}
+            {selectedTask.status === "queued_for_execution" && (
+              <div className="sticky bottom-0 border-t border-white/[0.08] bg-[#0D0E13]/95 backdrop-blur-lg px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs font-mono text-cyan-200">
+                  Queued in Waiting for Execution - will auto-start when a slot and repo lock free
+                  up.
+                </div>
+                <div className="flex items-center gap-2">
+                  {confirmingDelete ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingDelete(false)}
+                        className="rounded-full border border-white/12 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="confirm-delete-task-btn"
+                        disabled={actionBusy}
+                        onClick={() => void handleDeleteTask(selectedTask.id)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Confirm Delete
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="delete-task-btn"
+                      disabled={actionBusy}
+                      onClick={() => setConfirmingDelete(true)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/35 bg-rose-400/10 px-3.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete Card
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="cancel-task-btn"
+                    disabled={actionBusy}
+                    onClick={() => void handleCancelExecution(selectedTask.id)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-400/10 px-4 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/20 disabled:opacity-50"
+                  >
+                    <XCircle className="h-4 w-4" />
+                    Remove from Queue
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Sticky Delete Footer for Terminal States */}
+            {(selectedTask.status === "done" || selectedTask.status === "rejected") && (
+              <div className="sticky bottom-0 border-t border-white/[0.08] bg-[#0D0E13]/95 backdrop-blur-lg px-6 py-3 flex items-center justify-end gap-2">
+                {confirmingDelete ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDelete(false)}
+                      className="rounded-full border border-white/12 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="confirm-delete-task-btn"
+                      disabled={actionBusy}
+                      onClick={() => void handleDeleteTask(selectedTask.id)}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {busyAction === "delete" ? "Deleting..." : "Confirm Delete"}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="delete-task-btn"
+                    disabled={actionBusy}
+                    onClick={() => setConfirmingDelete(true)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/35 bg-rose-400/10 px-4 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Card
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Sticky HITL Decision Footer */}
             {(selectedTask.status === "queued_for_approval" ||
               selectedTask.status === "waiting_for_approval") && (
@@ -1414,70 +1661,108 @@ export function KanbanPage({
                     </div>
                   )}
 
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    data-testid="reject-task-btn"
-                    disabled={actionBusy}
-                    onClick={() => void handleReject(selectedTask.id)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 transition-colors disabled:opacity-50"
-                  >
-                    <XCircle className="h-4 w-4" />
-                    {busyAction === "reject" ? "Rejecting..." : "Reject"}
-                  </button>
-
-                  {selectedTask.status === "queued_for_approval" && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {confirmingDelete ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="confirm-delete-task-btn"
+                          disabled={actionBusy}
+                          onClick={() => void handleDeleteTask(selectedTask.id)}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {busyAction === "delete" ? "Deleting..." : "Confirm Delete"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingDelete(false)}
+                          className="rounded-full border border-white/12 px-3 py-2 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="delete-task-btn"
+                        disabled={actionBusy}
+                        onClick={() => setConfirmingDelete(true)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#14161D] px-3.5 py-2 text-xs font-medium text-zinc-300 hover:border-rose-400/40 hover:text-rose-200 transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete Card
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
                     <button
                       type="button"
-                      data-testid="approve-dispatch-btn"
+                      data-testid="reject-task-btn"
                       disabled={actionBusy}
-                      onClick={() => void handleApproveDispatch(selectedTask.id)}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-white px-5 py-2 text-xs font-semibold text-[#090A0D] hover:bg-zinc-200 shadow-[0_2px_14px_rgba(255,255,255,0.16)] transition-colors disabled:opacity-50"
+                      onClick={() => void handleReject(selectedTask.id)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/20 transition-colors disabled:opacity-50"
                     >
-                      <Play className="h-4 w-4" />
-                      {busyAction === "approve" ? "Dispatching..." : "Approve & Dispatch"}
+                      <XCircle className="h-4 w-4" />
+                      {busyAction === "reject" ? "Rejecting..." : "Reject"}
                     </button>
-                  )}
 
-                  {selectedTask.status === "waiting_for_approval" &&
-                    (() => {
-                      const workerFailed = selectedTask.workerResult?.success === false;
-                      const canRetry =
-                        workerFailed ||
-                        selectedTask.blockingReasons.length > 0 ||
-                        selectedTask.auditorResult?.passed === false;
-                      return (
-                        <>
-                          {canRetry && (
+                    {selectedTask.status === "queued_for_approval" && (
+                      <button
+                        type="button"
+                        data-testid="approve-dispatch-btn"
+                        disabled={actionBusy}
+                        onClick={() => void handleApproveDispatch(selectedTask.id)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-5 py-2 text-xs font-semibold text-[#090A0D] hover:bg-zinc-200 shadow-[0_2px_14px_rgba(255,255,255,0.16)] transition-colors disabled:opacity-50"
+                      >
+                        <Play className="h-4 w-4" />
+                        {busyAction === "approve" ? "Dispatching..." : "Approve & Dispatch"}
+                      </button>
+                    )}
+
+                    {selectedTask.status === "waiting_for_approval" &&
+                      (() => {
+                        const workerFailed = selectedTask.workerResult?.success === false;
+                        const canRetry =
+                          workerFailed ||
+                          selectedTask.blockingReasons.length > 0 ||
+                          selectedTask.auditorResult?.passed === false;
+                        return (
+                          <>
+                            {canRetry && (
+                              <button
+                                type="button"
+                                data-testid="retry-task-btn"
+                                disabled={actionBusy}
+                                onClick={() => void handleRetryExecution(selectedTask.id)}
+                                className="inline-flex items-center gap-1.5 rounded-full border border-[#9B8CFF]/45 bg-[#9B8CFF]/15 px-4 py-2 text-xs font-semibold text-[#E5E0FF] hover:bg-[#9B8CFF]/25 transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                {busyAction === "retry" ? "Retrying..." : "Retry Execution"}
+                              </button>
+                            )}
                             <button
                               type="button"
-                              data-testid="retry-task-btn"
-                              disabled={actionBusy}
-                              onClick={() => void handleRetryExecution(selectedTask.id)}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-[#9B8CFF]/45 bg-[#9B8CFF]/15 px-4 py-2 text-xs font-semibold text-[#E5E0FF] hover:bg-[#9B8CFF]/25 transition-colors disabled:opacity-50"
+                              data-testid="approve-publish-btn"
+                              disabled={actionBusy || workerFailed}
+                              title={
+                                workerFailed
+                                  ? "Worker execution failed. Retry execution before publishing."
+                                  : undefined
+                              }
+                              onClick={() => void handleApproveFinal(selectedTask.id)}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400 px-5 py-2 text-xs font-semibold text-[#06140E] hover:bg-emerald-300 shadow-[0_2px_14px_rgba(52,211,153,0.28)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              {busyAction === "retry" ? "Retrying..." : "Retry Execution"}
+                              <Check className="h-4 w-4" />
+                              {busyAction === "approve-final"
+                                ? "Publishing..."
+                                : "Approve & Publish"}
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            data-testid="approve-publish-btn"
-                            disabled={actionBusy || workerFailed}
-                            title={
-                              workerFailed
-                                ? "Worker execution failed. Retry execution before publishing."
-                                : undefined
-                            }
-                            onClick={() => void handleApproveFinal(selectedTask.id)}
-                            className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400 px-5 py-2 text-xs font-semibold text-[#06140E] hover:bg-emerald-300 shadow-[0_2px_14px_rgba(52,211,153,0.28)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                          >
-                            <Check className="h-4 w-4" />
-                            {busyAction === "approve-final" ? "Publishing..." : "Approve & Publish"}
-                          </button>
-                        </>
-                      );
-                    })()}
+                          </>
+                        );
+                      })()}
+                  </div>
                 </div>
               </div>
             )}

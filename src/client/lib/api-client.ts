@@ -1,5 +1,6 @@
 import type {
   ApiErrorResponse,
+  BatchUpdateBotsRequest,
   CreateRepoRequest,
   CreateRoutineRequest,
   DeleteRepoResponse,
@@ -168,6 +169,13 @@ export const apiClient = {
   updateBot(id: string, payload: UpdateBotRequest): Promise<AgentBot> {
     return requestJson<AgentBot>(`/api/bots/${encodeURIComponent(id)}`, {
       method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  batchUpdateBots(payload: BatchUpdateBotsRequest): Promise<AgentBot[]> {
+    return requestJson<AgentBot[]>("/api/bots/batch", {
+      method: "PUT",
       body: JSON.stringify(payload),
     });
   },

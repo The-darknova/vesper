@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS agent_bots (
   ),
   model TEXT NOT NULL DEFAULT '',
   custom_command TEXT,
+  custom_prompt TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'running', 'error')),
   current_task_id TEXT,
   current_activity TEXT NOT NULL DEFAULT 'Idle - awaiting dispatch',

@@ -532,6 +532,52 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     expect(goodBotPatch.status).toBe(200);
     expect(((await goodBotPatch.json()) as AgentBot).model).toBe("gpt-5");
 
+    // Batch save bots + customPrompt persistence
+    const reviewerBot = bots.find((b) => b.role === "reviewer");
+    if (!reviewerBot) {
+      throw new Error("Expected reviewer bot");
+    }
+    const batchBotRes = await fetch(`${live.baseUrl}/api/bots/batch`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bots: [
+          {
+            id: implementerBot.id,
+            cliProvider: "codex",
+            model: "gpt-5",
+            customPrompt: "Always include regression tests.",
+          },
+          {
+            id: reviewerBot.id,
+            cliProvider: "claude",
+            model: "claude-sonnet",
+            customPrompt: "Verify edge cases and security invariants.",
+          },
+        ],
+      }),
+    });
+    expect(batchBotRes.status).toBe(200);
+    const batchUpdated = (await batchBotRes.json()) as AgentBot[];
+    expect(batchUpdated).toHaveLength(2);
+    expect(batchUpdated.find((b) => b.id === implementerBot.id)?.customPrompt).toBe(
+      "Always include regression tests.",
+    );
+    expect(batchUpdated.find((b) => b.id === reviewerBot.id)?.customPrompt).toBe(
+      "Verify edge cases and security invariants.",
+    );
+
+    const badBatchRes = await fetch(`${live.baseUrl}/api/bots/batch`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bots: [
+          { id: implementerBot.id, cliProvider: "custom", customCommand: "bad cmd; rm -rf /" },
+        ],
+      }),
+    });
+    expect(badBatchRes.status).toBe(400);
+
     const badRoutineRes = await fetch(`${live.baseUrl}/api/routines`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

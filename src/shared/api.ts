@@ -147,6 +147,15 @@ export interface UpdateBotRequest {
   cliProvider?: CliProvider;
   model?: string;
   customCommand?: string | null;
+  customPrompt?: string;
+}
+
+export interface BatchUpdateBotsItem extends UpdateBotRequest {
+  id: string;
+}
+
+export interface BatchUpdateBotsRequest {
+  bots: BatchUpdateBotsItem[];
 }
 
 export interface CreateRoutineRequest {

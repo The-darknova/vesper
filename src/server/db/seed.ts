@@ -71,6 +71,23 @@ export function seedDefaultCategoryPolicies(db: DatabaseSync): number {
   }
 }
 
+export const DEFAULT_BOT_ROLE_PROMPTS: Record<BotRole, string> = {
+  checker:
+    "Act as the fleet coordinator. Inspect every open issue and PR against the repository's category and custom instructions, decide which items require action, pick the right actionType, and route each decision to the best specialist role (triage, implementer, reviewer, e2e_tester, conflict_resolver). On maintainer repos, act as the owner/maintainer: triage untriaged issues, implement fixes/enhancements directly, review/merge passing PRs, and reject failing PRs without posting redundant claim comments.",
+  triage:
+    "Analyze issues carefully, reproduce root causes in local code when possible, classify severity, identify duplicates, and recommend concrete next actions without mutating public GitHub state.",
+  implementer:
+    "Follow repository conventions strictly, write production-grade fixes with tests, run workspace checks, and prepare clear PR/comment drafts without pushing or publishing directly.",
+  reviewer:
+    "Perform thorough code review covering correctness, security, edge cases, tests, CI status, and merge conflicts. Provide actionable, evidence-backed feedback in draft review payloads.",
+  auditor:
+    "Independently verify every worker claim, check result, git working tree cleanliness, and policy compliance before approving. Fail closed if any claim is unverified or policy is violated.",
+  e2e_tester:
+    "Run real end-to-end verification flows against the local workspace and capture concrete reproduction details for any failures discovered.",
+  conflict_resolver:
+    "Analyze merge conflicts carefully between base and head branches, preserve intent from both sides, re-run verification checks, and summarize conflict resolutions.",
+};
+
 export interface DefaultBotSeed {
   name: string;
   role: BotRole;
@@ -130,10 +147,10 @@ export function seedDefaultBots(db: DatabaseSync): number {
   const now = new Date().toISOString();
   const insertStmt = db.prepare(
     `INSERT OR IGNORE INTO agent_bots (
-      id, name, role, cli_provider, model, custom_command, status,
+      id, name, role, cli_provider, model, custom_command, custom_prompt, status,
       current_task_id, current_activity, last_heartbeat, idle_since,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, NULL, 'idle', NULL, 'Idle - awaiting dispatch', NULL, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, NULL, '', 'idle', NULL, 'Idle - awaiting dispatch', NULL, ?, ?, ?)`,
   );
 
   db.exec("BEGIN IMMEDIATE;");

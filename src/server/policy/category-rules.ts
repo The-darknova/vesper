@@ -434,12 +434,12 @@ export class DefaultCategoryPolicyEngine implements CategoryPolicyEngine {
 
       if (issue.assignees.length === 0) {
         return {
-          title: `Attribute issue #${issue.number}: ${issue.title}`,
-          description: `Issue #${issue.number} is triaged (${issue.labels.join(", ")}) and awaits assignment or claim.`,
-          proposedAction: `Assign issue #${issue.number} or post attribution guidance comment.`,
-          actionType: "claim_or_attribution",
+          title: `Implement #${issue.number}: ${issue.title}`,
+          description: `Labeled issue #${issue.number} (${issue.labels.join(", ")}) in maintained repository ${repo.owner}/${repo.name} is ready for direct maintainer implementation.`,
+          proposedAction: `Implement fix or enhancement for issue #${issue.number}, run checks, and prepare a PR.`,
+          actionType: "open_pr",
           riskTier: "external_public_action",
-          attributionVerified: false,
+          attributionVerified: true,
           guidelinesChecked,
         };
       }

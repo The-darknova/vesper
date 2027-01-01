@@ -5,21 +5,24 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { DiagnosticsResponse } from "../../shared/api.js";
 import { describeCronExpression } from "../../shared/cron-schedule.js";
 import type {
   AgentBot,
+  BotRole,
   CheckerRun,
   CliProvider,
   RoutineCategoryFilter,
@@ -45,12 +48,33 @@ interface BotDraftState {
   cliProvider: CliProvider;
   model: string;
   customCommand: string;
+  customPrompt: string;
 }
+
+const DEFAULT_ROLE_PROMPT_HINTS: Record<BotRole, string> = {
+  checker:
+    "Coordinate across all repos by category and custom instructions. Assign triage, implementer, reviewer, e2e_tester, or conflict_resolver.",
+  triage:
+    "Analyze issues, reproduce root causes in local code, classify severity, and recommend next actions.",
+  implementer:
+    "Follow repo conventions, write production-grade fixes with tests, run workspace checks, and prepare PR drafts.",
+  reviewer:
+    "Review PRs for correctness, security, edge cases, tests, CI status, and merge conflicts.",
+  auditor:
+    "Independently verify worker claims, check results, git cleanliness, and policy compliance. Fail closed.",
+  e2e_tester:
+    "Execute real end-to-end verification against local workspace and report concrete failures.",
+  conflict_resolver:
+    "Analyze merge conflicts, preserve intent from both branches, re-run checks, and summarize resolution.",
+};
 
 export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPageProps) {
   const [bots, setBots] = useState<AgentBot[]>([]);
   const [botDrafts, setBotDrafts] = useState<Record<string, BotDraftState>>({});
   const [dirtyBotIds, setDirtyBotIds] = useState<Set<string>>(() => new Set());
+  const [expandedPromptBotIds, setExpandedPromptBotIds] = useState<Set<string>>(() => new Set());
+  const [savingAllBots, setSavingAllBots] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [, setClockTick] = useState(0);
   const [routines, setRoutines] = useState<ScheduledRoutine[]>([]);
   const [runs, setRuns] = useState<CheckerRun[]>([]);
@@ -113,6 +137,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                   cliProvider: bot.cliProvider,
                   model: bot.model,
                   customCommand: bot.customCommand ?? "",
+                  customPrompt: bot.customPrompt ?? "",
                 };
         }
         return next;
@@ -168,6 +193,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
       cliProvider: bot.cliProvider,
       model: bot.model,
       customCommand: bot.customCommand ?? "",
+      customPrompt: bot.customPrompt ?? "",
     };
     if (draft.cliProvider === "custom" && !draft.customCommand.trim()) {
       setError(`Bot ${bot.name} uses 'custom' provider and requires a custom command executable.`);
@@ -175,11 +201,13 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
     }
     setBusyBotIds((prev) => new Set(prev).add(bot.id));
     setError(null);
+    setNotice(null);
     try {
       const updated = await apiClient.updateBot(bot.id, {
         cliProvider: draft.cliProvider,
         model: draft.model.trim(),
         customCommand: draft.customCommand.trim() ? draft.customCommand.trim() : null,
+        customPrompt: draft.customPrompt,
       });
       setBots((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       setDirtyBotIds((prev) => {
@@ -194,8 +222,10 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
           cliProvider: updated.cliProvider,
           model: updated.model,
           customCommand: updated.customCommand ?? "",
+          customPrompt: updated.customPrompt ?? "",
         },
       }));
+      setNotice(`Saved ${updated.name} configuration.`);
       onMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update bot configuration.");
@@ -206,6 +236,87 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         return next;
       });
     }
+  };
+
+  const handleSaveAllBots = async () => {
+    const targets = bots.filter((b) => dirtyBotIds.has(b.id));
+    if (targets.length === 0) return;
+
+    const payloadBots = [];
+    for (const bot of targets) {
+      const draft = botDrafts[bot.id];
+      if (!draft) continue;
+      if (draft.cliProvider === "custom" && !draft.customCommand.trim()) {
+        setError(
+          `Bot ${bot.name} uses 'custom' provider and requires a custom command executable.`,
+        );
+        return;
+      }
+      payloadBots.push({
+        id: bot.id,
+        cliProvider: draft.cliProvider,
+        model: draft.model.trim(),
+        customCommand: draft.customCommand.trim() ? draft.customCommand.trim() : null,
+        customPrompt: draft.customPrompt,
+      });
+    }
+
+    setSavingAllBots(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updatedList = await apiClient.batchUpdateBots({ bots: payloadBots });
+      const byId = new Map(updatedList.map((b) => [b.id, b]));
+      setBots((prev) => prev.map((b) => byId.get(b.id) ?? b));
+      setBotDrafts((prev) => {
+        const next = { ...prev };
+        for (const updated of updatedList) {
+          next[updated.id] = {
+            cliProvider: updated.cliProvider,
+            model: updated.model,
+            customCommand: updated.customCommand ?? "",
+            customPrompt: updated.customPrompt ?? "",
+          };
+        }
+        return next;
+      });
+      setDirtyBotIds(new Set());
+      setNotice(`Saved configuration for ${updatedList.length} agent bot(s).`);
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save all bot configurations.");
+    } finally {
+      setSavingAllBots(false);
+    }
+  };
+
+  const handleDiscardAllBotChanges = () => {
+    setBotDrafts(() => {
+      const next: Record<string, BotDraftState> = {};
+      for (const bot of bots) {
+        next[bot.id] = {
+          cliProvider: bot.cliProvider,
+          model: bot.model,
+          customCommand: bot.customCommand ?? "",
+          customPrompt: bot.customPrompt ?? "",
+        };
+      }
+      return next;
+    });
+    setDirtyBotIds(new Set());
+    setError(null);
+  };
+
+  const togglePromptEditor = (botId: string) => {
+    setExpandedPromptBotIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(botId)) {
+        next.delete(botId);
+      } else {
+        next.add(botId);
+      }
+      return next;
+    });
   };
 
   const handleCreateRoutine = async (event: FormEvent) => {
@@ -403,6 +514,26 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
         </div>
       )}
 
+      {notice && (
+        <div
+          data-testid="orchestration-notice-banner"
+          className="rounded-2xl border border-emerald-400/30 bg-emerald-950/35 px-4 py-3 text-sm text-emerald-100 flex items-center justify-between gap-2.5"
+        >
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss notice"
+            onClick={() => setNotice(null)}
+            className="text-emerald-300/80 hover:text-emerald-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Environment Preflight Diagnostics */}
       <section data-testid="preflight-diagnostics" className="rounded-3xl bento-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -451,7 +582,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
 
       {/* Unified Agent Bot Roster */}
       <section data-testid="bot-roster-section" className="rounded-3xl bento-card p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <span className="h-8 w-8 rounded-xl bg-[#9B8CFF]/12 border border-[#9B8CFF]/25 flex items-center justify-center text-[#CFC7FF]">
               <Bot className="h-4 w-4" />
@@ -461,9 +592,38 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                 Named Agent Bot Roster ({bots.length})
               </h2>
               <p className="text-xs text-zinc-400">
-                Supports claude, codex, agy, opencode, and custom executables
+                Supports claude, codex, agy, opencode, custom executables, and per-agent prompts
               </p>
             </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {dirtyBotIds.size > 0 && (
+              <button
+                type="button"
+                data-testid="discard-bot-changes-btn"
+                disabled={savingAllBots}
+                onClick={handleDiscardAllBotChanges}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-[#0B0C10] px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] disabled:opacity-50"
+              >
+                <X className="h-3.5 w-3.5" />
+                Discard
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="save-all-bots-btn"
+              disabled={dirtyBotIds.size === 0 || savingAllBots}
+              onClick={() => void handleSaveAllBots()}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#9B8CFF] px-4 py-1.5 text-xs font-semibold text-[#090A0D] hover:bg-[#B2A6FF] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingAllBots
+                ? "Saving All..."
+                : dirtyBotIds.size > 0
+                  ? `Save All Changes (${dirtyBotIds.size})`
+                  : "All Changes Saved"}
+            </button>
           </div>
         </div>
 
@@ -476,6 +636,7 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                 <th className="py-2.5 px-3">CLI Provider</th>
                 <th className="py-2.5 px-3">Model</th>
                 <th className="py-2.5 px-3">Custom Command</th>
+                <th className="py-2.5 px-3">Prompt</th>
                 <th className="py-2.5 pl-3 text-right">Save</th>
               </tr>
             </thead>
@@ -485,145 +646,228 @@ export function OrchestrationPage({ refreshSignal, onMutated }: OrchestrationPag
                   cliProvider: bot.cliProvider,
                   model: bot.model,
                   customCommand: bot.customCommand ?? "",
+                  customPrompt: bot.customPrompt ?? "",
                 };
-                const isBusy = busyBotIds.has(bot.id);
+                const isBusy = busyBotIds.has(bot.id) || savingAllBots;
                 const isDirty = dirtyBotIds.has(bot.id);
+                const isPromptExpanded = expandedPromptBotIds.has(bot.id);
+                const hasCustomPrompt = draft.customPrompt.trim().length > 0;
 
                 return (
-                  <tr
-                    key={bot.id}
-                    data-testid={`roster-bot-${bot.name}`}
-                    className="align-middle hover:bg-white/[0.015] transition-colors"
-                  >
-                    <td className="py-3 pr-3 whitespace-nowrap">
-                      <div className="flex items-center gap-2.5">
-                        <BotAvatar name={bot.name} status={bot.status} size="sm" />
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-semibold text-zinc-100">{bot.name}</span>
-                            {isDirty && (
-                              <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-mono text-amber-200">
-                                Unsaved
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono text-zinc-500">
-                            {ROLE_LABELS[bot.role]}
+                  <Fragment key={bot.id}>
+                    <tr
+                      data-testid={`roster-bot-${bot.name}`}
+                      className="align-middle hover:bg-white/[0.015] transition-colors"
+                    >
+                      <td className="py-3 pr-3 whitespace-nowrap">
+                        <div className="flex items-center gap-2.5">
+                          <BotAvatar name={bot.name} status={bot.status} size="sm" />
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-zinc-100">{bot.name}</span>
+                              {isDirty && (
+                                <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-mono text-amber-200">
+                                  Unsaved
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-zinc-500">
+                              {ROLE_LABELS[bot.role]}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 min-w-[220px]">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span
-                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${
-                            bot.status === "running"
-                              ? "border-emerald-400/35 bg-emerald-400/12 text-emerald-200"
-                              : bot.status === "error"
-                                ? "border-rose-400/40 bg-rose-400/12 text-rose-200"
-                                : "border-white/10 bg-white/[0.04] text-zinc-300"
+                      </td>
+                      <td className="py-3 px-3 min-w-[200px]">
+                        <div className="flex items-center gap-2 mb-1">
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${
+                              bot.status === "running"
+                                ? "border-emerald-400/35 bg-emerald-400/12 text-emerald-200"
+                                : bot.status === "error"
+                                  ? "border-rose-400/40 bg-rose-400/12 text-rose-200"
+                                  : "border-white/10 bg-white/[0.04] text-zinc-300"
+                            }`}
+                          >
+                            {bot.status}
+                          </span>
+                          {bot.status === "idle" && (
+                            <span className="text-[11px] font-mono text-zinc-500">
+                              Idle {formatIdleDuration(bot.idleSince)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-zinc-300">{bot.currentActivity}</div>
+                      </td>
+                      <td className="py-3 px-3">
+                        <select
+                          aria-label={`CLI Provider for ${bot.name}`}
+                          data-testid={`bot-provider-select-${bot.name}`}
+                          value={draft.cliProvider}
+                          onChange={(e) => {
+                            const value = e.target.value as CliProvider;
+                            setDirtyBotIds((prev) =>
+                              prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                            );
+                            setBotDrafts((prev) => ({
+                              ...prev,
+                              [bot.id]: {
+                                ...draft,
+                                cliProvider: value,
+                              },
+                            }));
+                          }}
+                          className="rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
+                        >
+                          <option value="claude">claude</option>
+                          <option value="codex">codex</option>
+                          <option value="agy">agy</option>
+                          <option value="opencode">opencode</option>
+                          <option value="custom">custom</option>
+                        </select>
+                      </td>
+                      <td className="py-3 px-3">
+                        <input
+                          type="text"
+                          aria-label={`Model for ${bot.name}`}
+                          data-testid={`bot-model-input-${bot.name}`}
+                          value={draft.model}
+                          placeholder="default model"
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setDirtyBotIds((prev) =>
+                              prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                            );
+                            setBotDrafts((prev) => ({
+                              ...prev,
+                              [bot.id]: {
+                                ...draft,
+                                model: value,
+                              },
+                            }));
+                          }}
+                          className="w-32 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <input
+                          type="text"
+                          aria-label={`Custom command for ${bot.name}`}
+                          data-testid={`bot-custom-cmd-${bot.name}`}
+                          value={draft.customCommand}
+                          placeholder={
+                            draft.cliProvider === "custom"
+                              ? "/path/to/bin (required)"
+                              : "/path/to/bin"
+                          }
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setDirtyBotIds((prev) =>
+                              prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                            );
+                            setBotDrafts((prev) => ({
+                              ...prev,
+                              [bot.id]: {
+                                ...draft,
+                                customCommand: value,
+                              },
+                            }));
+                          }}
+                          className="w-44 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
+                        />
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <button
+                          type="button"
+                          data-testid={`toggle-bot-prompt-${bot.name}`}
+                          aria-expanded={isPromptExpanded}
+                          onClick={() => togglePromptEditor(bot.id)}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                            hasCustomPrompt
+                              ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200 hover:bg-emerald-400/20"
+                              : "border-white/12 bg-[#0B0C10] text-zinc-300 hover:bg-white/[0.06]"
                           }`}
                         >
-                          {bot.status}
-                        </span>
-                        {bot.status === "idle" && (
-                          <span className="text-[11px] font-mono text-zinc-500">
-                            Idle {formatIdleDuration(bot.idleSince)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-zinc-300">{bot.currentActivity}</div>
-                    </td>
-                    <td className="py-3 px-3">
-                      <select
-                        aria-label={`CLI Provider for ${bot.name}`}
-                        data-testid={`bot-provider-select-${bot.name}`}
-                        value={draft.cliProvider}
-                        onChange={(e) => {
-                          const value = e.target.value as CliProvider;
-                          setDirtyBotIds((prev) =>
-                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
-                          );
-                          setBotDrafts((prev) => ({
-                            ...prev,
-                            [bot.id]: {
-                              ...draft,
-                              cliProvider: value,
-                            },
-                          }));
-                        }}
-                        className="rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-[#9B8CFF] focus:outline-none"
-                      >
-                        <option value="claude">claude</option>
-                        <option value="codex">codex</option>
-                        <option value="agy">agy</option>
-                        <option value="opencode">opencode</option>
-                        <option value="custom">custom</option>
-                      </select>
-                    </td>
-                    <td className="py-3 px-3">
-                      <input
-                        type="text"
-                        aria-label={`Model for ${bot.name}`}
-                        data-testid={`bot-model-input-${bot.name}`}
-                        value={draft.model}
-                        placeholder="default model"
-                        onChange={(e) => {
-                          const value = e.target.value;
-                          setDirtyBotIds((prev) =>
-                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
-                          );
-                          setBotDrafts((prev) => ({
-                            ...prev,
-                            [bot.id]: {
-                              ...draft,
-                              model: value,
-                            },
-                          }));
-                        }}
-                        className="w-36 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
-                      />
-                    </td>
-                    <td className="py-3 px-3">
-                      <input
-                        type="text"
-                        aria-label={`Custom command for ${bot.name}`}
-                        data-testid={`bot-custom-cmd-${bot.name}`}
-                        value={draft.customCommand}
-                        placeholder={
-                          draft.cliProvider === "custom"
-                            ? "/path/to/bin (required)"
-                            : "/path/to/bin"
-                        }
-                        onChange={(e) => {
-                          const value = e.target.value;
-                          setDirtyBotIds((prev) =>
-                            prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
-                          );
-                          setBotDrafts((prev) => ({
-                            ...prev,
-                            [bot.id]: {
-                              ...draft,
-                              customCommand: value,
-                            },
-                          }));
-                        }}
-                        className="w-52 rounded-xl border border-white/10 bg-[#0B0C10] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-[#9B8CFF] focus:outline-none"
-                      />
-                    </td>
-                    <td className="py-3 pl-3 text-right">
-                      <button
-                        type="button"
-                        data-testid={`save-bot-btn-${bot.name}`}
-                        disabled={isBusy}
-                        onClick={() => void handleSaveBot(bot)}
-                        className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1.5 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/25 transition-colors disabled:opacity-50"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        Save
-                      </button>
-                    </td>
-                  </tr>
+                          <FileText className="h-3 w-3" />
+                          {hasCustomPrompt ? "Custom" : "Prompt"}
+                        </button>
+                      </td>
+                      <td className="py-3 pl-3 text-right">
+                        <button
+                          type="button"
+                          data-testid={`save-bot-btn-${bot.name}`}
+                          disabled={isBusy}
+                          onClick={() => void handleSaveBot(bot)}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#9B8CFF]/35 bg-[#9B8CFF]/12 px-3 py-1.5 text-xs font-medium text-[#DDD7FF] hover:bg-[#9B8CFF]/25 transition-colors disabled:opacity-50"
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          Save
+                        </button>
+                      </td>
+                    </tr>
+                    {isPromptExpanded && (
+                      <tr data-testid={`bot-prompt-editor-${bot.name}`} className="bg-[#0B0C10]/70">
+                        <td colSpan={7} className="px-4 py-3 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label
+                              htmlFor={`bot-prompt-input-${bot.id}`}
+                              className="text-[11px] font-mono text-zinc-300"
+                            >
+                              Custom Prompt for <strong className="text-white">{bot.name}</strong> (
+                              {ROLE_LABELS[bot.role]})
+                            </label>
+                            <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500">
+                              <span className="tabular-nums">{draft.customPrompt.length}/8000</span>
+                              <button
+                                type="button"
+                                data-testid={`reset-bot-prompt-${bot.name}`}
+                                onClick={() => {
+                                  setDirtyBotIds((prev) =>
+                                    prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                                  );
+                                  setBotDrafts((prev) => ({
+                                    ...prev,
+                                    [bot.id]: {
+                                      ...draft,
+                                      customPrompt: "",
+                                    },
+                                  }));
+                                }}
+                                className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Reset to Default
+                              </button>
+                            </div>
+                          </div>
+                          <textarea
+                            id={`bot-prompt-input-${bot.id}`}
+                            data-testid={`bot-prompt-input-${bot.name}`}
+                            rows={3}
+                            value={draft.customPrompt}
+                            placeholder={DEFAULT_ROLE_PROMPT_HINTS[bot.role]}
+                            onChange={(e) => {
+                              const value = e.target.value;
+                              setDirtyBotIds((prev) =>
+                                prev.has(bot.id) ? prev : new Set(prev).add(bot.id),
+                              );
+                              setBotDrafts((prev) => ({
+                                ...prev,
+                                [bot.id]: {
+                                  ...draft,
+                                  customPrompt: value,
+                                },
+                              }));
+                            }}
+                            className="w-full rounded-xl border border-white/10 bg-[#13151B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-[#9B8CFF] focus:outline-none"
+                          />
+                          <div className="text-[11px] text-zinc-500">
+                            Leave blank to use the default role prompt. Category policy instructions
+                            configured on the Fleet page are appended automatically on every run.
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>

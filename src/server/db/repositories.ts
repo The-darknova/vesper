@@ -63,6 +63,7 @@ interface AgentBotRow {
   cli_provider: CliProvider;
   model: string;
   custom_command: string | null;
+  custom_prompt?: string;
   status: BotStatus;
   current_task_id: string | null;
   current_activity: string;
@@ -164,6 +165,7 @@ function mapAgentBot(row: AgentBotRow): AgentBot {
     cliProvider: row.cli_provider,
     model: row.model,
     customCommand: row.custom_command,
+    customPrompt: row.custom_prompt ?? "",
     status: row.status,
     currentTaskId: row.current_task_id,
     currentActivity: row.current_activity,
@@ -442,6 +444,11 @@ export interface UpdateBotConfigInput {
   cliProvider?: CliProvider;
   model?: string;
   customCommand?: string | null;
+  customPrompt?: string;
+}
+
+export interface BatchUpdateBotConfigInput extends UpdateBotConfigInput {
+  id: string;
 }
 
 export class AgentBotsRepository {
@@ -486,6 +493,7 @@ export class AgentBotsRepository {
          SET cli_provider = ?,
              model = ?,
              custom_command = ?,
+             custom_prompt = ?,
              updated_at = ?
          WHERE id = ?`,
       )
@@ -493,10 +501,34 @@ export class AgentBotsRepository {
         patch.cliProvider ?? existing.cliProvider,
         patch.model !== undefined ? patch.model : existing.model,
         patch.customCommand !== undefined ? patch.customCommand : existing.customCommand,
+        patch.customPrompt !== undefined ? patch.customPrompt : existing.customPrompt,
         now,
         id,
       );
     return this.getById(id);
+  }
+
+  batchUpdateConfig(updates: BatchUpdateBotConfigInput[]): AgentBot[] {
+    const updated: AgentBot[] = [];
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const entry of updates) {
+        const res = this.updateConfig(entry.id, entry);
+        if (!res) {
+          throw new Error(`Agent bot not found: ${entry.id}`);
+        }
+        updated.push(res);
+      }
+      this.db.exec("COMMIT;");
+      return updated;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction was already aborted by SQLite.
+      }
+      throw error;
+    }
   }
 
   setRunning(id: string, activity: string, taskId: string | null = null): AgentBot | null {

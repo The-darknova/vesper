@@ -3,7 +3,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { extractStructuredJson, NodeAgentCliRunner } from "../../src/server/adapters/agent-cli.js";
+import {
+  cleanAgentSummary,
+  extractStructuredJson,
+  NodeAgentCliRunner,
+  shouldUseAgentBinOverride,
+} from "../../src/server/adapters/agent-cli.js";
 import { GhAdapterError, NodeGhAdapter } from "../../src/server/adapters/gh.js";
 import { NodeGitAdapter } from "../../src/server/adapters/git.js";
 import { NodeSubprocessRunner, runCommand } from "../../src/server/adapters/process.js";
@@ -757,5 +762,17 @@ describe("DefaultCategoryPolicyEngine", () => {
     expect(extractStructuredJson(wrappedText)).toEqual({
       summary: "Plain inner agent summary",
     });
+
+    const agyEnvelope = JSON.stringify({
+      conversation_id: "66f43ec5-2a39-44ba-87e9-4f7c5ab633d8",
+      status: "SUCCESS",
+      response: "### Attribution Assessment\nEverything checked cleanly.",
+    });
+    expect(cleanAgentSummary(agyEnvelope)).toBe(
+      "### Attribution Assessment\nEverything checked cleanly.",
+    );
+    expect(shouldUseAgentBinOverride("agy", "claude")).toBe(false);
+    expect(shouldUseAgentBinOverride("agy", "agy")).toBe(true);
+    expect(shouldUseAgentBinOverride(FAKE_AGENT_PATH, "claude")).toBe(true);
   });
 });

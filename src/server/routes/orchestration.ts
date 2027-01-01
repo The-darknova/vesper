@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type {
+  BatchUpdateBotsRequest,
   CreateRoutineRequest,
   TriggerCheckerRunRequest,
   UpdateBotRequest,
@@ -17,6 +18,7 @@ import { CheckerConflictError, type CheckerEngine } from "../engine/checker.js";
 import { CronScheduleError, computeNextRunAt } from "../engine/scheduler.js";
 import type { TelemetryService } from "../engine/telemetry.js";
 
+const MAX_CUSTOM_PROMPT_LEN = 8_000;
 const VALID_CLI_PROVIDERS = new Set<CliProvider>(["claude", "codex", "agy", "opencode", "custom"]);
 const VALID_CATEGORY_FILTERS = new Set<RoutineCategoryFilter>([
   "all",
@@ -37,6 +39,127 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
   router.get("/bots", (c) => {
     return c.json(deps.repos.bots.list());
   });
+
+  const handleBatchUpdateBots = async (c: import("hono").Context) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+
+    if (!isPlainObject(rawBody)) {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+
+    const body = rawBody as Partial<BatchUpdateBotsRequest>;
+    if (!Array.isArray(body.bots) || body.bots.length === 0) {
+      return c.json({ error: "bots must be a non-empty array." }, 400);
+    }
+
+    const validatedUpdates: Array<{
+      id: string;
+      cliProvider?: CliProvider;
+      model?: string;
+      customCommand?: string | null;
+      customPrompt?: string;
+    }> = [];
+
+    for (const entry of body.bots) {
+      if (!isPlainObject(entry) || typeof entry.id !== "string" || !entry.id.trim()) {
+        return c.json({ error: "Each bot update must include a valid string id." }, 400);
+      }
+      const existing = deps.repos.bots.getById(entry.id);
+      if (!existing) {
+        return c.json({ error: `Agent bot not found: ${entry.id}` }, 404);
+      }
+
+      if (
+        entry.cliProvider !== undefined &&
+        (typeof entry.cliProvider !== "string" ||
+          !VALID_CLI_PROVIDERS.has(entry.cliProvider as CliProvider))
+      ) {
+        return c.json({ error: `Invalid cliProvider for bot ${existing.name}.` }, 400);
+      }
+
+      let validatedModel: string | undefined;
+      if (entry.model !== undefined) {
+        if (typeof entry.model !== "string") {
+          return c.json({ error: `model must be a string for bot ${existing.name}.` }, 400);
+        }
+        const modelCheck = validateModelName(entry.model);
+        if (!modelCheck.ok) {
+          return c.json({ error: modelCheck.error }, 400);
+        }
+        validatedModel = modelCheck.value;
+      }
+
+      let validatedCustomCommand: string | null | undefined;
+      if (entry.customCommand !== undefined) {
+        if (entry.customCommand !== null && typeof entry.customCommand !== "string") {
+          return c.json(
+            { error: `customCommand must be a string or null for bot ${existing.name}.` },
+            400,
+          );
+        }
+        const cmdValidation = validateCustomCommand(entry.customCommand);
+        if (!cmdValidation.ok) {
+          return c.json({ error: cmdValidation.error }, 400);
+        }
+        validatedCustomCommand = cmdValidation.value;
+      }
+
+      let validatedCustomPrompt: string | undefined;
+      if (entry.customPrompt !== undefined) {
+        if (typeof entry.customPrompt !== "string") {
+          return c.json({ error: `customPrompt must be a string for bot ${existing.name}.` }, 400);
+        }
+        if (entry.customPrompt.length > MAX_CUSTOM_PROMPT_LEN) {
+          return c.json(
+            {
+              error: `customPrompt must be ${MAX_CUSTOM_PROMPT_LEN} characters or fewer for bot ${existing.name}.`,
+            },
+            400,
+          );
+        }
+        validatedCustomPrompt = entry.customPrompt;
+      }
+
+      const effectiveProvider =
+        (entry.cliProvider as CliProvider | undefined) ?? existing.cliProvider;
+      const effectiveCustomCommand =
+        validatedCustomCommand !== undefined ? validatedCustomCommand : existing.customCommand;
+      if (effectiveProvider === "custom" && !effectiveCustomCommand) {
+        return c.json(
+          {
+            error: `Custom CLI provider requires a non-empty customCommand executable for ${existing.name}.`,
+          },
+          400,
+        );
+      }
+
+      validatedUpdates.push({
+        id: existing.id,
+        cliProvider: entry.cliProvider as CliProvider | undefined,
+        model: validatedModel,
+        customCommand: validatedCustomCommand,
+        customPrompt: validatedCustomPrompt,
+      });
+    }
+
+    const updatedBots = deps.repos.bots.batchUpdateConfig(validatedUpdates);
+    deps.telemetry.emitActivity({
+      eventType: "bot_updated",
+      status: "info",
+      message: `Saved configuration for ${updatedBots.length} agent bot(s) in batch.`,
+      metadata: { count: updatedBots.length, botNames: updatedBots.map((b) => b.name) },
+    });
+    deps.telemetry.emitStateChanged("bot", "updated");
+    return c.json(updatedBots);
+  };
+
+  router.put("/bots/batch", handleBatchUpdateBots);
+  router.patch("/bots/batch", handleBatchUpdateBots);
 
   router.patch("/bots/:id", async (c) => {
     const id = c.req.param("id");
@@ -99,10 +222,25 @@ export function createOrchestrationRoutes(deps: OrchestrationRouteDeps): Hono {
       );
     }
 
+    let validatedCustomPrompt: string | undefined;
+    if (body.customPrompt !== undefined) {
+      if (typeof body.customPrompt !== "string") {
+        return c.json({ error: "customPrompt must be a string." }, 400);
+      }
+      if (body.customPrompt.length > MAX_CUSTOM_PROMPT_LEN) {
+        return c.json(
+          { error: `customPrompt must be ${MAX_CUSTOM_PROMPT_LEN} characters or fewer.` },
+          400,
+        );
+      }
+      validatedCustomPrompt = body.customPrompt;
+    }
+
     const updated = deps.repos.bots.updateConfig(id, {
       cliProvider: body.cliProvider,
       model: validatedModel,
       customCommand: validatedCustomCommand,
+      customPrompt: validatedCustomPrompt,
     });
 
     if (!updated) {

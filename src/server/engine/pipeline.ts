@@ -21,6 +21,7 @@ import {
   resolveReposDir,
 } from "../config/repos-dir.js";
 import type { DbRepositories } from "../db/repositories.js";
+import { DEFAULT_BOT_ROLE_PROMPTS } from "../db/seed.js";
 import { evaluateRiskGate } from "./gating.js";
 import { ExecutionJobRegistry } from "./jobs.js";
 import { InvalidTaskTransitionError, TaskNotFoundError } from "./orchestrator.js";
@@ -1052,7 +1053,16 @@ export class ExecutionPipeline {
         let cliError: string | null = null;
 
         if (workerBot && !gitError && !signal?.aborted) {
+          const categoryPolicy = this.repos.categoryPolicies.getByCategory(repo.category);
+          const rolePrompt =
+            workerBot.customPrompt.trim() ||
+            DEFAULT_BOT_ROLE_PROMPTS[workerBot.role] ||
+            DEFAULT_BOT_ROLE_PROMPTS.implementer;
           const prompt = [
+            `Role Instructions: ${rolePrompt}`,
+            categoryPolicy && categoryPolicy.instructions.length > 0
+              ? `Category Policy Instructions (${categoryPolicy.title}):\n${categoryPolicy.instructions.map((rule) => `- ${rule}`).join("\n")}`
+              : "",
             `Execute worker step for task "${task.title}" (${task.actionType}, category=${repo.category}).`,
             `Repository: ${repoSlug}`,
             `Proposed action: ${task.proposedAction}`,
@@ -1235,7 +1245,13 @@ export class ExecutionPipeline {
       let cliPassed = workerResult.success;
       let cliSummary = "";
       if (auditorBot && workerResult.success) {
+        const categoryPolicy = this.repos.categoryPolicies.getByCategory(repo.category);
+        const auditorPrompt = auditorBot.customPrompt.trim() || DEFAULT_BOT_ROLE_PROMPTS.auditor;
         const prompt = [
+          `Role Instructions: ${auditorPrompt}`,
+          categoryPolicy && categoryPolicy.instructions.length > 0
+            ? `Category Policy Instructions (${categoryPolicy.title}):\n${categoryPolicy.instructions.map((rule) => `- ${rule}`).join("\n")}`
+            : "",
           `Audit worker execution for task "${task.title}" (${task.actionType}, riskTier=${task.riskTier}).`,
           `Worker success: ${workerResult.success}`,
           `Checks passed: ${workerResult.checksPassed}`,
@@ -1243,7 +1259,9 @@ export class ExecutionPipeline {
           `Policy compliant: ${policyCompliant}`,
           `Worker summary: ${workerResult.summary}`,
           'Respond with JSON: { "passed": boolean, "summary": string, "findings": string[] }.',
-        ].join("\n");
+        ]
+          .filter(Boolean)
+          .join("\n");
 
         try {
           const cliRes = await this.agentCli.run({

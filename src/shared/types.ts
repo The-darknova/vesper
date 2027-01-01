@@ -82,6 +82,7 @@ export interface AgentBot {
   cliProvider: CliProvider;
   model: string;
   customCommand: string | null;
+  customPrompt: string;
   status: BotStatus;
   currentTaskId: string | null;
   currentActivity: string;

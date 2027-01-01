@@ -44,6 +44,7 @@ function makeBot(overrides: Partial<AgentBot> = {}): AgentBot {
     cliProvider: "agy",
     model: "",
     customCommand: null,
+    customPrompt: "",
     status: "idle",
     currentTaskId: null,
     currentActivity: "Idle",

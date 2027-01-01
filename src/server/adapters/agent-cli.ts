@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   AgentCliRunner,
   AgentCliRunRequest,
@@ -8,7 +9,32 @@ import type { CliProvider } from "../../shared/types.js";
 import { validateCustomCommand } from "../../shared/validation.js";
 import { NodeSubprocessRunner } from "./process.js";
 
-const DEFAULT_AGENT_TIMEOUT_MS = 120_000;
+const DEFAULT_AGENT_TIMEOUT_MS = 300_000;
+const MIN_AGENT_TIMEOUT_MS = 10_000;
+const MAX_AGENT_TIMEOUT_MS = 1_800_000;
+
+export const KNOWN_PROVIDER_BINS = new Set(["claude", "codex", "agy", "opencode"]);
+
+export function resolveAgentTimeoutMs(): number {
+  const raw = process.env.VESPER_AGENT_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_AGENT_TIMEOUT_MS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_AGENT_TIMEOUT_MS;
+  return Math.max(MIN_AGENT_TIMEOUT_MS, Math.min(MAX_AGENT_TIMEOUT_MS, parsed));
+}
+
+export function shouldUseAgentBinOverride(
+  overrideBin: string | undefined,
+  targetBin: string,
+): boolean {
+  const trimmed = overrideBin?.trim();
+  if (!trimmed) return false;
+  const overrideBase = path.basename(trimmed).toLowerCase();
+  const targetBase = path.basename(targetBin).toLowerCase();
+  if (overrideBase === targetBase) return true;
+  // Do not redirect e.g. `claude` flags to `agy` when VESPER_AGENT_BIN names a real provider CLI.
+  return !KNOWN_PROVIDER_BINS.has(overrideBase);
+}
 
 export interface NodeAgentCliRunnerOptions {
   runner?: SubprocessRunner;
@@ -201,6 +227,27 @@ export function extractStructuredJson(stdout: string): Record<string, unknown> |
   return extractStructuredJsonInternal(stdout, 0);
 }
 
+/**
+ * Unwraps raw JSON CLI envelopes (such as `{"conversation_id":...,"response":"..."}`)
+ * into clean human-readable prose suitable for UI turn summaries.
+ */
+export function cleanAgentSummary(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{")) {
+    const parsed = tryParseJsonObject(trimmed);
+    if (parsed) {
+      const unwrapped = unwrapCliEnvelope(parsed, 0);
+      if (typeof unwrapped.summary === "string" && unwrapped.summary.trim()) {
+        return unwrapped.summary.trim();
+      }
+      const nested = extractNestedEnvelopeText(parsed);
+      if (nested) return nested;
+    }
+  }
+  return trimmed;
+}
+
 function buildProviderCommand(
   provider: CliProvider,
   prompt: string,
@@ -257,7 +304,7 @@ export class NodeAgentCliRunner implements AgentCliRunner {
 
   constructor(options: NodeAgentCliRunnerOptions = {}) {
     this.runner = options.runner ?? new NodeSubprocessRunner();
-    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? resolveAgentTimeoutMs();
   }
 
   async run(request: AgentCliRunRequest): Promise<AgentCliRunResult> {
@@ -284,7 +331,8 @@ export class NodeAgentCliRunner implements AgentCliRunner {
     }
 
     const overrideBin = process.env.VESPER_AGENT_BIN?.trim();
-    const bin = overrideBin && overrideBin.length > 0 ? overrideBin : built.bin;
+    const bin =
+      overrideBin && shouldUseAgentBinOverride(overrideBin, built.bin) ? overrideBin : built.bin;
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
 
     const env: Record<string, string> = {

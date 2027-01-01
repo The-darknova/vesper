@@ -62,6 +62,11 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE repositories ADD COLUMN managed_checkout INTEGER NOT NULL DEFAULT 0;");
   }
 
+  const botCols = db.prepare("PRAGMA table_info(agent_bots)").all() as Array<{ name: string }>;
+  if (!botCols.some((col) => col.name === "custom_prompt")) {
+    db.exec("ALTER TABLE agent_bots ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT '';");
+  }
+
   // Add performance and integrity indexes idempotently.
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_activity_events_task_id ON activity_events(task_id);

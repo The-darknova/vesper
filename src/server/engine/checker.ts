@@ -398,7 +398,9 @@ export class CheckerEngine {
           ? {
               guidelinesSummary: guidelines.guidelinesSummary,
               guidelinesInspected: true,
-              attributionRule: guidelines.detectedAttributionRule,
+              ...(guidelines.detectedAttributionRule !== null
+                ? { attributionRule: guidelines.detectedAttributionRule }
+                : {}),
             }
           : {}),
         lastScannedAt: new Date().toISOString(),

@@ -1,6 +1,75 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { BotRole, CliProvider } from "../../shared/types.js";
+import type { BotRole, CliProvider, RepoCategory } from "../../shared/types.js";
+
+export interface DefaultCategoryPolicySeed {
+  category: RepoCategory;
+  title: string;
+  instructions: string[];
+}
+
+export const DEFAULT_CATEGORY_POLICIES: readonly DefaultCategoryPolicySeed[] = [
+  {
+    category: "maintainer",
+    title: "Maintainer",
+    instructions: [
+      "Act as the repository maintainer: triage untriaged issues, classify severity, and implement fixes or enhancements directly via PRs.",
+      "Do NOT post claim or attribution comments on your own maintained repositories unless explicitly coordinating external contributors.",
+      "Review incoming PRs with code checks, E2E verification, and merge conflict inspection.",
+      "Validated passing PRs can execute safe_validated_merge; failing PRs queue REQUEST_CHANGES review with detailed failure notes.",
+    ],
+  },
+  {
+    category: "collaborator",
+    title: "Collaborator",
+    instructions: [
+      "Inspect repository guidelines, coordinate with maintainers, claim unassigned issues when required, implement changes, and open PRs.",
+      "Iterate on maintainer review feedback and request re-review until merged.",
+      "Run real E2E verification against real data and file evidence-backed issues when defects surface.",
+    ],
+  },
+  {
+    category: "contributor",
+    title: "Open Source Contributor",
+    instructions: [
+      "HARD GUARD: Never checkout branches or start implementation until repository guidelines are inspected.",
+      "HARD GUARD: Attribution or claim approval must be verified per repo rule before open_pr execution.",
+      "Follow upstream CONTRIBUTING.md conventions strictly and iterate cleanly on maintainer review comments once a PR is open.",
+    ],
+  },
+];
+
+export function seedDefaultCategoryPolicies(db: DatabaseSync): number {
+  const now = new Date().toISOString();
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO category_policies (
+      category, title, instructions_json, updated_at
+    ) VALUES (?, ?, ?, ?)`,
+  );
+
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    let inserted = 0;
+    for (const policy of DEFAULT_CATEGORY_POLICIES) {
+      const res = insertStmt.run(
+        policy.category,
+        policy.title,
+        JSON.stringify(policy.instructions),
+        now,
+      );
+      inserted += Number(res.changes);
+    }
+    db.exec("COMMIT;");
+    return inserted;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback error if transaction was already aborted by SQLite.
+    }
+    throw error;
+  }
+}
 
 export interface DefaultBotSeed {
   name: string;

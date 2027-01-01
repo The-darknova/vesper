@@ -68,6 +68,13 @@ export interface Repository {
   updatedAt: string;
 }
 
+export interface CategoryPolicyConfig {
+  category: RepoCategory;
+  title: string;
+  instructions: string[];
+  updatedAt: string;
+}
+
 export interface AgentBot {
   id: string;
   name: string;

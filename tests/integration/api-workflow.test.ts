@@ -393,12 +393,63 @@ describe("Milestone 4: HTTP + SSE Server Integration Workflow", () => {
     expect(contribRepo.attributionRule).toBe("require_claim_comment");
     expect(contribRepo.guidelinesSummary).toContain("CONTRIBUTING.md");
 
-    // Inspect guidelines endpoint + 404 check
+    // Inspect guidelines endpoint + bulk inspect + 404 check
+    const beforeInspectTs = contribRepo.lastScannedAt;
     const inspectRes = await fetch(
       `${live.baseUrl}/api/repos/${contribRepo.id}/inspect-guidelines`,
       { method: "POST" },
     );
     expect(inspectRes.status).toBe(200);
+    const inspectedRepo = (await inspectRes.json()) as Repository;
+    expect(inspectedRepo.lastScannedAt).toBeTruthy();
+    expect(inspectedRepo.lastScannedAt).not.toBe(beforeInspectTs);
+
+    // Re-inspecting a repo whose docs do not state an attribution rule preserves existing rule
+    const maintBefore = await (
+      await fetch(`${live.baseUrl}/api/repos/${maintRepo.id}/inspect-guidelines`, {
+        method: "POST",
+      })
+    ).json();
+    expect((maintBefore as Repository).attributionRule).toBe("none");
+
+    const bulkInspectRes = await fetch(`${live.baseUrl}/api/repos/inspect-guidelines-all`, {
+      method: "POST",
+    });
+    expect(bulkInspectRes.status).toBe(200);
+    const bulkInspect = (await bulkInspectRes.json()) as {
+      total: number;
+      inspected: number;
+      failed: number;
+      results: Array<{ ok: boolean }>;
+    };
+    expect(bulkInspect.total).toBe(3);
+    expect(bulkInspect.failed).toBe(0);
+    expect(bulkInspect.inspected).toBe(3);
+
+    // Category policies CRUD (GET / PATCH / POST reset)
+    const policiesRes = await fetch(`${live.baseUrl}/api/category-policies`);
+    expect(policiesRes.status).toBe(200);
+    const policies = (await policiesRes.json()) as Array<{
+      category: string;
+      instructions: string[];
+    }>;
+    expect(policies.map((p) => p.category)).toEqual(["maintainer", "collaborator", "contributor"]);
+
+    const patchPolicyRes = await fetch(`${live.baseUrl}/api/category-policies/maintainer`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instructions: ["Act as owner.", "Review PRs strictly."] }),
+    });
+    expect(patchPolicyRes.status).toBe(200);
+    const patchedPolicy = (await patchPolicyRes.json()) as { instructions: string[] };
+    expect(patchedPolicy.instructions).toEqual(["Act as owner.", "Review PRs strictly."]);
+
+    const resetPolicyRes = await fetch(`${live.baseUrl}/api/category-policies/maintainer/reset`, {
+      method: "POST",
+    });
+    expect(resetPolicyRes.status).toBe(200);
+    const resetPolicy = (await resetPolicyRes.json()) as { instructions: string[] };
+    expect(resetPolicy.instructions.length).toBeGreaterThanOrEqual(3);
 
     const missingInspectRes = await fetch(
       `${live.baseUrl}/api/repos/missing-id/inspect-guidelines`,

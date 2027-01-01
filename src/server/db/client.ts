@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveDbPath } from "../config/env.js";
 import { SCHEMA_SQL } from "./schema.js";
-import { seedDefaultBots } from "./seed.js";
+import { seedDefaultBots, seedDefaultCategoryPolicies } from "./seed.js";
 
 export interface RecoveryReport {
   recoveredBots: number;
@@ -384,6 +384,7 @@ export function initializeDatabase(dbPath?: string): {
   const db = openDatabase(dbPath);
   initializeSchema(db);
   seedDefaultBots(db);
+  seedDefaultCategoryPolicies(db);
   const recovery = recoverInterruptedState(db);
   return { db, recovery };
 }

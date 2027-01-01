@@ -5,20 +5,24 @@ import type {
   DeleteRepoResponse,
   DiagnosticsResponse,
   HealthResponse,
+  InspectAllGuidelinesResponse,
   ListTasksQuery,
   OverviewResponse,
   RejectTaskRequest,
   ReplanTaskRequest,
   TriggerCheckerRunRequest,
   UpdateBotRequest,
+  UpdateCategoryPolicyRequest,
   UpdateRepoRequest,
   UpdateRoutineRequest,
   UpdateTaskDraftRequest,
 } from "../../shared/api.js";
 import type {
   AgentBot,
+  CategoryPolicyConfig,
   CheckerRun,
   KanbanTask,
+  RepoCategory,
   Repository,
   ScheduledRoutine,
 } from "../../shared/types.js";
@@ -123,6 +127,38 @@ export const apiClient = {
     return requestJson<Repository>(`/api/repos/${encodeURIComponent(id)}/inspect-guidelines`, {
       method: "POST",
     });
+  },
+
+  inspectAllRepoGuidelines(): Promise<InspectAllGuidelinesResponse> {
+    return requestJson<InspectAllGuidelinesResponse>("/api/repos/inspect-guidelines-all", {
+      method: "POST",
+    });
+  },
+
+  listCategoryPolicies(signal?: AbortSignal): Promise<CategoryPolicyConfig[]> {
+    return requestJson<CategoryPolicyConfig[]>("/api/category-policies", { signal });
+  },
+
+  updateCategoryPolicy(
+    category: RepoCategory,
+    payload: UpdateCategoryPolicyRequest,
+  ): Promise<CategoryPolicyConfig> {
+    return requestJson<CategoryPolicyConfig>(
+      `/api/category-policies/${encodeURIComponent(category)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  resetCategoryPolicy(category: RepoCategory): Promise<CategoryPolicyConfig> {
+    return requestJson<CategoryPolicyConfig>(
+      `/api/category-policies/${encodeURIComponent(category)}/reset`,
+      {
+        method: "POST",
+      },
+    );
   },
 
   listBots(signal?: AbortSignal): Promise<AgentBot[]> {

@@ -3,7 +3,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
-import type { CreateRepoRequest, DeleteRepoResponse, UpdateRepoRequest } from "../../shared/api.js";
+import type {
+  CreateRepoRequest,
+  DeleteRepoResponse,
+  InspectAllGuidelinesItemResult,
+  InspectAllGuidelinesResponse,
+  UpdateCategoryPolicyRequest,
+  UpdateRepoRequest,
+} from "../../shared/api.js";
 import type { CategoryPolicyEngine, GitAdapter } from "../../shared/contracts.js";
 import type { AttributionRule, RepoCategory } from "../../shared/types.js";
 import { isPlainObject, parseRepoUrl, validateBranchName } from "../../shared/validation.js";
@@ -18,6 +25,8 @@ import type { RepoLockManager } from "../engine/repo-lock.js";
 import type { TelemetryService } from "../engine/telemetry.js";
 
 const MAX_GUIDELINES_SUMMARY_LEN = 8_000;
+const MAX_POLICY_INSTRUCTIONS = 25;
+const MAX_POLICY_INSTRUCTION_LEN = 600;
 
 const VALID_CATEGORIES = new Set<RepoCategory>(["maintainer", "collaborator", "contributor"]);
 const VALID_ATTRIBUTION_RULES = new Set<AttributionRule>([
@@ -60,8 +69,217 @@ async function isDirectory(targetPath: string): Promise<boolean> {
 export function createFleetRoutes(deps: FleetRouteDeps): Hono {
   const router = new Hono();
 
+  const inspectSingleRepoGuidelines = async (existingId: string) => {
+    const existing = deps.repos.repos.getById(existingId);
+    if (!existing) return null;
+
+    const inspectWork = async () => {
+      let localPath = existing.localPath;
+      let managedCheckout = existing.managedCheckout ?? false;
+      const parsedUrl = parseRepoUrl(existing.url);
+
+      if (!localPath && parsedUrl.ok) {
+        const targetPath = resolveRepoCheckoutPath(deps.reposDir, existing.owner, existing.name);
+        try {
+          const cloneResult = await deps.git.ensureClone(
+            existing.url,
+            targetPath,
+            existing.defaultBranch,
+          );
+          localPath = cloneResult.repoPath;
+          managedCheckout = isManagedRepoPath(deps.reposDir, cloneResult.repoPath);
+        } catch {
+          if (parsedUrl.value.isLocal) {
+            const candidate = toLocalFsPath(parsedUrl.value.normalizedUrl);
+            if (await isDirectory(candidate)) {
+              localPath = candidate;
+              managedCheckout = false;
+            }
+          }
+        }
+      } else if (localPath) {
+        try {
+          if (managedCheckout) {
+            await deps.git.ensureClone(existing.url, localPath, existing.defaultBranch);
+          } else {
+            await deps.git.fetch(localPath);
+          }
+        } catch {
+          // Local-only directory or unreachable remote; proceed with local inspection.
+        }
+      }
+
+      const inspectionTarget = localPath ?? `${existing.owner}/${existing.name}`;
+      const inspection = await deps.policy.inspectGuidelines(inspectionTarget);
+
+      return deps.repos.repos.update(existingId, {
+        localPath,
+        managedCheckout,
+        guidelinesSummary: inspection.guidelinesSummary,
+        guidelinesInspected: inspection.guidelinesFound,
+        lastScannedAt: new Date().toISOString(),
+        ...(inspection.guidelinesFound && inspection.detectedAttributionRule !== null
+          ? { attributionRule: inspection.detectedAttributionRule }
+          : {}),
+      });
+    };
+
+    return deps.repoLocks
+      ? await deps.repoLocks.withRepoLock(existingId, inspectWork)
+      : await inspectWork();
+  };
+
+  router.get("/category-policies", (c) => {
+    return c.json(deps.repos.categoryPolicies.list());
+  });
+
+  router.patch("/category-policies/:category", async (c) => {
+    const category = c.req.param("category") as RepoCategory;
+    if (!VALID_CATEGORIES.has(category)) {
+      return c.json(
+        { error: "Invalid category. Expected 'maintainer', 'collaborator', or 'contributor'." },
+        400,
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body." }, 400);
+    }
+    if (!isPlainObject(rawBody)) {
+      return c.json({ error: "Request body must be a JSON object." }, 400);
+    }
+    const body = rawBody as Partial<UpdateCategoryPolicyRequest>;
+    if (
+      !Array.isArray(body.instructions) ||
+      body.instructions.some((item) => typeof item !== "string")
+    ) {
+      return c.json({ error: "instructions must be an array of strings." }, 400);
+    }
+    const cleaned = body.instructions.map((item) => item.trim()).filter((item) => item.length > 0);
+    if (cleaned.length > MAX_POLICY_INSTRUCTIONS) {
+      return c.json(
+        { error: `instructions may contain at most ${MAX_POLICY_INSTRUCTIONS} items.` },
+        400,
+      );
+    }
+    if (cleaned.some((item) => item.length > MAX_POLICY_INSTRUCTION_LEN)) {
+      return c.json(
+        { error: `Each instruction must be ${MAX_POLICY_INSTRUCTION_LEN} characters or fewer.` },
+        400,
+      );
+    }
+
+    const updated = deps.repos.categoryPolicies.update(category, cleaned);
+    if (!updated) {
+      return c.json({ error: `Category policy not found: ${category}` }, 404);
+    }
+
+    deps.telemetry.emitActivity({
+      eventType: "category_policy_updated",
+      status: "info",
+      message: `Updated ${updated.title} category instructions (${updated.instructions.length} rule(s)).`,
+      metadata: { category: updated.category, count: updated.instructions.length },
+    });
+    deps.telemetry.emitStateChanged("category_policy", "updated", updated.category);
+    return c.json(updated);
+  });
+
+  router.post("/category-policies/:category/reset", (c) => {
+    const category = c.req.param("category") as RepoCategory;
+    if (!VALID_CATEGORIES.has(category)) {
+      return c.json(
+        { error: "Invalid category. Expected 'maintainer', 'collaborator', or 'contributor'." },
+        400,
+      );
+    }
+    const reset = deps.repos.categoryPolicies.reset(category);
+    if (!reset) {
+      return c.json({ error: `Category policy not found: ${category}` }, 404);
+    }
+    deps.telemetry.emitActivity({
+      eventType: "category_policy_updated",
+      status: "info",
+      message: `Reset ${reset.title} category instructions to defaults.`,
+      metadata: { category: reset.category, reset: true },
+    });
+    deps.telemetry.emitStateChanged("category_policy", "updated", reset.category);
+    return c.json(reset);
+  });
+
   router.get("/repos", (c) => {
     return c.json(deps.repos.repos.list());
+  });
+
+  router.post("/repos/inspect-guidelines-all", async (c) => {
+    const allRepos = deps.repos.repos.list();
+    const results: InspectAllGuidelinesItemResult[] = new Array(allRepos.length);
+    let nextIndex = 0;
+    const concurrency = Math.min(3, Math.max(1, allRepos.length));
+
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < allRepos.length) {
+          const idx = nextIndex;
+          nextIndex += 1;
+          const repo = allRepos[idx];
+          if (!repo) continue;
+          const slug = `${repo.owner}/${repo.name}`;
+          try {
+            const updated = await inspectSingleRepoGuidelines(repo.id);
+            if (!updated) {
+              results[idx] = {
+                repoId: repo.id,
+                slug,
+                ok: false,
+                guidelinesInspected: false,
+                summary: "Repository no longer exists.",
+                error: "Repository not found",
+              };
+              continue;
+            }
+            results[idx] = {
+              repoId: updated.id,
+              slug,
+              ok: true,
+              guidelinesInspected: updated.guidelinesInspected === true,
+              summary: updated.guidelinesSummary,
+            };
+          } catch (error) {
+            const errMsg = error instanceof Error ? error.message : String(error);
+            results[idx] = {
+              repoId: repo.id,
+              slug,
+              ok: false,
+              guidelinesInspected: false,
+              summary: `Failed to inspect ${slug}: ${errMsg}`,
+              error: errMsg,
+            };
+          }
+        }
+      }),
+    );
+
+    const inspected = results.filter((r) => r.ok && r.guidelinesInspected).length;
+    const failed = results.filter((r) => !r.ok).length;
+
+    deps.telemetry.emitActivity({
+      eventType: "repo_guidelines_inspected",
+      status: failed > 0 ? "warning" : "info",
+      message: `Bulk re-inspected guidelines across ${allRepos.length} repo(s): ${inspected} inspected, ${failed} failed.`,
+      metadata: { total: allRepos.length, inspected, failed },
+    });
+    deps.telemetry.emitStateChanged("repository", "updated");
+
+    const response: InspectAllGuidelinesResponse = {
+      total: allRepos.length,
+      inspected,
+      failed,
+      results,
+    };
+    return c.json(response);
   });
 
   router.post("/repos", async (c) => {
@@ -187,7 +405,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
 
       let guidelinesSummary = "";
       let guidelinesInspected = false;
-      let detectedRule: AttributionRule = "require_claim_comment";
+      let detectedRule: AttributionRule | null = null;
       try {
         const inspection = await deps.policy.inspectGuidelines(inspectionTarget);
         guidelinesSummary = inspection.guidelinesSummary;
@@ -196,6 +414,9 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       } catch {
         guidelinesSummary = "";
       }
+
+      const defaultAttributionRule: AttributionRule =
+        body.category === "maintainer" ? "none" : "require_claim_comment";
 
       try {
         const created = deps.repos.repos.create({
@@ -208,7 +429,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
           guidelinesSummary,
           guidelinesInspected,
           managedCheckout,
-          attributionRule: body.attributionRule ?? detectedRule,
+          attributionRule: body.attributionRule ?? detectedRule ?? defaultAttributionRule,
           defaultBranch,
           enabled: body.enabled ?? true,
         });
@@ -420,56 +641,7 @@ export function createFleetRoutes(deps: FleetRouteDeps): Hono {
       return c.json({ error: `Repository not found: ${id}` }, 404);
     }
 
-    const inspectWork = async () => {
-      let localPath = existing.localPath;
-      let managedCheckout = existing.managedCheckout ?? false;
-      const parsedUrl = parseRepoUrl(existing.url);
-
-      if (!localPath && parsedUrl.ok) {
-        const targetPath = resolveRepoCheckoutPath(deps.reposDir, existing.owner, existing.name);
-        try {
-          const cloneResult = await deps.git.ensureClone(
-            existing.url,
-            targetPath,
-            existing.defaultBranch,
-          );
-          localPath = cloneResult.repoPath;
-          managedCheckout = isManagedRepoPath(deps.reposDir, cloneResult.repoPath);
-        } catch {
-          if (parsedUrl.value.isLocal) {
-            const candidate = toLocalFsPath(parsedUrl.value.normalizedUrl);
-            if (await isDirectory(candidate)) {
-              localPath = candidate;
-              managedCheckout = false;
-            }
-          }
-        }
-      } else if (localPath) {
-        try {
-          await deps.git.fetch(localPath);
-        } catch {
-          // Local-only directory or unreachable remote; proceed with local inspection.
-        }
-      }
-
-      const inspectionTarget = localPath ?? `${existing.owner}/${existing.name}`;
-      const inspection = await deps.policy.inspectGuidelines(inspectionTarget);
-
-      return deps.repos.repos.update(id, {
-        localPath,
-        managedCheckout,
-        guidelinesSummary: inspection.guidelinesSummary,
-        guidelinesInspected: inspection.guidelinesFound,
-        ...(inspection.guidelinesFound
-          ? { attributionRule: inspection.detectedAttributionRule }
-          : {}),
-      });
-    };
-
-    const updated = deps.repoLocks
-      ? await deps.repoLocks.withRepoLock(id, inspectWork)
-      : await inspectWork();
-
+    const updated = await inspectSingleRepoGuidelines(id);
     if (!updated) {
       return c.json({ error: `Repository not found: ${id}` }, 404);
     }

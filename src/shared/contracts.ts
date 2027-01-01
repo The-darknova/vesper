@@ -219,7 +219,7 @@ export interface AgentCliRunner {
 export interface GuidelineInspectionResult {
   guidelinesFound: boolean;
   guidelinesSummary: string;
-  detectedAttributionRule: AttributionRule;
+  detectedAttributionRule: AttributionRule | null;
   requiredChecks: string[];
   inspectedFiles: string[];
 }

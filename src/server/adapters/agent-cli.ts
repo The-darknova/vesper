@@ -78,20 +78,75 @@ const DOMAIN_JSON_KEYS = new Set([
 
 const ENVELOPE_TEXT_KEYS = ["result", "response", "output", "text", "content"] as const;
 
-function unwrapCliEnvelope(obj: Record<string, unknown>, depth: number): Record<string, unknown> {
-  if (depth >= 2) return obj;
-  if (Object.keys(obj).some((key) => DOMAIN_JSON_KEYS.has(key))) {
-    return obj;
+function hasDomainKeys(obj: Record<string, unknown>): boolean {
+  return Object.keys(obj).some((key) => DOMAIN_JSON_KEYS.has(key));
+}
+
+function isErrorEnvelope(obj: Record<string, unknown>): boolean {
+  return (
+    obj.is_error === true ||
+    (typeof obj.status === "string" && obj.status.toUpperCase() === "ERROR")
+  );
+}
+
+function extractEnvelopeErrorText(obj: Record<string, unknown>): string | null {
+  for (const key of ["error", "result", "message", "response", "detail"] as const) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+    if (isPlainObject(val)) {
+      const nested = extractEnvelopeErrorText(val);
+      if (nested) return nested;
+    }
   }
+  return null;
+}
+
+function extractNestedEnvelopeText(obj: Record<string, unknown>): string | null {
   for (const key of ENVELOPE_TEXT_KEYS) {
     const inner = obj[key];
     if (typeof inner === "string" && inner.trim().length > 0) {
-      const extracted = extractStructuredJsonInternal(inner, depth + 1);
-      if (extracted) {
-        return extracted;
-      }
-      return { summary: inner.trim() };
+      return inner.trim();
     }
+  }
+  if (
+    isPlainObject(obj.part) &&
+    typeof obj.part.text === "string" &&
+    obj.part.text.trim().length > 0
+  ) {
+    return obj.part.text.trim();
+  }
+  if (isPlainObject(obj.message)) {
+    const msgContent = obj.message.content;
+    if (typeof msgContent === "string" && msgContent.trim().length > 0) {
+      return msgContent.trim();
+    }
+    if (Array.isArray(msgContent)) {
+      const joined = msgContent
+        .map((item) =>
+          isPlainObject(item) && typeof item.text === "string" ? item.text.trim() : "",
+        )
+        .filter((s) => s.length > 0)
+        .join("\n");
+      if (joined.length > 0) return joined;
+    }
+  }
+  return null;
+}
+
+function unwrapCliEnvelope(obj: Record<string, unknown>, depth: number): Record<string, unknown> {
+  if (depth >= 2) return obj;
+  if (hasDomainKeys(obj)) {
+    return obj;
+  }
+  const innerText = extractNestedEnvelopeText(obj);
+  if (innerText) {
+    const extracted = extractStructuredJsonInternal(innerText, depth + 1);
+    if (extracted) {
+      return extracted;
+    }
+    return { summary: innerText };
   }
   return obj;
 }
@@ -114,12 +169,27 @@ function extractStructuredJsonInternal(
     if (parsed) return unwrapCliEnvelope(parsed, depth);
   }
 
-  for (const candidate of extractBalancedJsonObjects(trimmed)) {
+  const rawCandidates = extractBalancedJsonObjects(trimmed);
+  let lastDomainObj: Record<string, unknown> | null = null;
+  let lastTextSummary: Record<string, unknown> | null = null;
+  let firstParsed: Record<string, unknown> | null = null;
+
+  for (const candidate of rawCandidates) {
     const parsed = tryParseJsonObject(candidate);
-    if (parsed) return unwrapCliEnvelope(parsed, depth);
+    if (!parsed) continue;
+    if (!firstParsed) firstParsed = parsed;
+
+    const unwrapped = unwrapCliEnvelope(parsed, depth);
+    if (hasDomainKeys(unwrapped)) {
+      lastDomainObj = unwrapped;
+    } else if (extractNestedEnvelopeText(parsed)) {
+      lastTextSummary = unwrapped;
+    }
   }
 
-  return null;
+  if (lastDomainObj) return lastDomainObj;
+  if (lastTextSummary) return lastTextSummary;
+  return firstParsed ? unwrapCliEnvelope(firstParsed, depth) : null;
 }
 
 export function extractStructuredJson(stdout: string): Record<string, unknown> | null {
@@ -148,9 +218,9 @@ function buildProviderCommand(
       return { ok: true, bin: "codex", args };
     }
     case "agy": {
-      const args = ["-p", "--output-format", "json", "--no-server"];
+      const args = ["--output-format", "json", "--no-server", "--disable-slash-commands"];
       if (cleanModel) args.push("--model", cleanModel);
-      args.push("--", prompt);
+      args.push(`--print=${prompt}`);
       return { ok: true, bin: "agy", args };
     }
     case "opencode": {
@@ -227,25 +297,40 @@ export class NodeAgentCliRunner implements AgentCliRunner {
       signal: request.signal,
     });
 
+    const rawDirect = tryParseJsonObject(res.stdout.trim());
+    const outerErrorEnvelope = rawDirect && isErrorEnvelope(rawDirect) ? rawDirect : null;
     const extracted = extractStructuredJson(res.stdout);
-    let parsedJson = extracted;
-    if (!parsedJson && res.exitCode === 0 && !res.timedOut && res.stdout.trim().length > 0) {
+    let parsedJson = outerErrorEnvelope ? null : extracted;
+    if (
+      !outerErrorEnvelope &&
+      !parsedJson &&
+      res.exitCode === 0 &&
+      !res.timedOut &&
+      res.stdout.trim().length > 0
+    ) {
       parsedJson = { summary: res.stdout.trim() };
     }
 
+    let exitCode = res.exitCode;
     let errorMessage: string | null = null;
     if (res.timedOut) {
       errorMessage = `Agent CLI '${bin}' timed out after ${timeoutMs}ms.`;
     } else if (res.exitCode !== 0) {
-      const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
+      const envelopeErr = outerErrorEnvelope ? extractEnvelopeErrorText(outerErrorEnvelope) : null;
+      const detail =
+        res.stderr.trim() || envelopeErr || res.stdout.trim() || `exit code ${res.exitCode}`;
       errorMessage = `Agent CLI '${bin}' failed (${res.exitCode}): ${detail}`;
+    } else if (outerErrorEnvelope) {
+      exitCode = 1;
+      const detail = extractEnvelopeErrorText(outerErrorEnvelope) || "Agent CLI reported an error.";
+      errorMessage = `Agent CLI '${bin}' failed: ${detail}`;
     }
 
     return {
       provider: request.provider,
       command: bin,
       args: built.args,
-      exitCode: res.exitCode,
+      exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
       durationMs: res.durationMs,

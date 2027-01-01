@@ -244,7 +244,10 @@ export class CheckerEngine {
           }
           allReports.push(...repoReports);
           queueItem.status = "completed";
-          queueItem.summary = `Inspected ${queueItem.inspectedIssues} issue(s), ${queueItem.inspectedPrs} PR(s); generated ${repoReports.length} report(s).`;
+          const warningSuffix = queueItem.summary?.startsWith("Sub-agent warning:")
+            ? ` (${queueItem.summary})`
+            : "";
+          queueItem.summary = `Inspected ${queueItem.inspectedIssues} issue(s), ${queueItem.inspectedPrs} PR(s); generated ${repoReports.length} report(s).${warningSuffix}`;
 
           this.telemetry.emitActivity({
             botId: (subBot ?? checkerBot)?.id ?? null,
@@ -432,6 +435,7 @@ export class CheckerEngine {
     queueItem.inspectedPrs = prDetails.length;
 
     let cliNote = "";
+    let cliWarning = "";
     let cliE2eFailureSummary = "";
     if (bot) {
       const prompt = [
@@ -465,12 +469,23 @@ export class CheckerEngine {
             cliE2eFailureSummary = parsedE2eFailure.trim();
           }
         } else if (cliResult.errorMessage) {
-          cliNote = `Sub-agent CLI exited with ${cliResult.exitCode}: ${cliResult.errorMessage}`;
+          cliWarning = `Sub-agent CLI exited with ${cliResult.exitCode}: ${cliResult.errorMessage}`;
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        cliNote = `Sub-agent CLI unavailable: ${msg}`;
+        cliWarning = `Sub-agent CLI unavailable: ${msg}`;
       }
+    }
+
+    if (cliWarning) {
+      queueItem.summary = `Sub-agent warning: ${cliWarning}`;
+      this.telemetry.emitActivity({
+        botId: bot?.id ?? null,
+        repoId: updatedRepo.id,
+        eventType: "checker_subagent_warning",
+        status: "warning",
+        message: `${repoSlug}: ${cliWarning}`,
+      });
     }
 
     const reports: SubAgentReport[] = [];

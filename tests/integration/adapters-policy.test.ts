@@ -353,14 +353,13 @@ describe("NodeAgentCliRunner against fake-agent-cli.mjs", () => {
       model: "gemini-pro",
     });
     expect(agyRes.args).toEqual([
-      "-p",
       "--output-format",
       "json",
       "--no-server",
+      "--disable-slash-commands",
       "--model",
       "gemini-pro",
-      "--",
-      "Audit PR #20",
+      "--print=Audit PR #20",
     ]);
     expect(agyRes.parsedJson?.provider).toBe("agy");
 

@@ -118,7 +118,9 @@ function buildDefaultDraftPayload(
         body:
           typeof cliDraft?.body === "string" && cliDraft.body.trim()
             ? cliDraft.body
-            : `Claiming issue ${refNum ? `#${refNum}` : task.sourceRef} in accordance with repository guidelines: ${task.proposedAction}`,
+            : repo.category === "maintainer"
+              ? `Maintainer attribution note for issue ${refNum ? `#${refNum}` : task.sourceRef}: ${task.proposedAction}`
+              : `Claiming issue ${refNum ? `#${refNum}` : task.sourceRef} in accordance with repository guidelines: ${task.proposedAction}`,
       };
     case "public_comment":
       return task.sourceType === "pr"
@@ -289,6 +291,70 @@ export class ExecutionPipeline {
     void this.executeDispatchedTask(task, repo, controller).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`Async task execution failed for ${task.id}: ${msg}\n`);
+    });
+    return task;
+  }
+
+  private prepareRetryTask(taskId: string): {
+    task: KanbanTask;
+    repo: Repository;
+    controller: AbortController;
+  } {
+    if (this.inFlightFinalTaskRepos.has(taskId)) {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} while final execution is in progress.`,
+      );
+    }
+    const initialTask = this.repos.tasks.getById(taskId);
+    if (!initialTask) {
+      throw new TaskNotFoundError(taskId);
+    }
+    if (initialTask.status !== "waiting_for_approval") {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} from status '${initialTask.status}'. Expected 'waiting_for_approval'.`,
+      );
+    }
+    const repo = this.repos.repos.getById(initialTask.repoId);
+    if (!repo) {
+      throw new Error(`Repository not found for task ${taskId}: ${initialTask.repoId}`);
+    }
+
+    const dispatched = this.repos.tasks.transitionStatus(taskId, ["waiting_for_approval"], {
+      status: "approved_dispatched",
+      workerResult: null,
+      auditorResult: null,
+      blockingReasons: [],
+    });
+    if (!dispatched) {
+      throw new InvalidTaskTransitionError(
+        `Cannot retry task ${taskId} because its status changed concurrently.`,
+      );
+    }
+
+    const controller = this.jobs.register(`task:${dispatched.id}`);
+    this.telemetry.emitActivity({
+      botId: dispatched.assignedBotId,
+      repoId: dispatched.repoId,
+      taskId: dispatched.id,
+      eventType: "task_retried",
+      status: "info",
+      message: `Retrying "${dispatched.title}" from clean worker and auditor state.`,
+    });
+    this.telemetry.emitStateChanged("task", "updated", dispatched.id);
+
+    return { task: dispatched, repo, controller };
+  }
+
+  async retryTask(taskId: string): Promise<KanbanTask> {
+    const { task, repo, controller } = this.prepareRetryTask(taskId);
+    return this.executeDispatchedTask(task, repo, controller);
+  }
+
+  startRetryAsync(taskId: string): KanbanTask {
+    const { task, repo, controller } = this.prepareRetryTask(taskId);
+    void this.executeDispatchedTask(task, repo, controller).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`Async task retry failed for ${task.id}: ${msg}\n`);
     });
     return task;
   }
@@ -688,6 +754,12 @@ export class ExecutionPipeline {
       );
     }
 
+    if (task.workerResult && !task.workerResult.success) {
+      throw new InvalidTaskTransitionError(
+        "Cannot publish final action because the worker phase failed. Retry execution first.",
+      );
+    }
+
     this.inFlightFinalTaskRepos.set(taskId, task.repoId);
     try {
       const repo = this.repos.repos.getById(task.repoId);
@@ -1070,7 +1142,7 @@ export class ExecutionPipeline {
           repoId: repo.id,
           taskId: task.id,
           eventType: "worker_completed",
-          status: success && checksPassed && !hasMergeConflicts ? "success" : "warning",
+          status: !success ? "error" : checksPassed && !hasMergeConflicts ? "success" : "warning",
           message: `${botName} finished worker phase: ${summary}`,
           durationMs,
           metadata: {
@@ -1126,20 +1198,22 @@ export class ExecutionPipeline {
     });
 
     try {
-      const findings: string[] = [];
+      let findings: string[] = [];
       const checksVerified =
         workerResult.success && workerResult.checksPassed && !workerResult.hasMergeConflicts;
 
       if (!workerResult.success) {
-        findings.push(workerResult.summary || "Worker execution failed.");
+        findings = appendUniqueReason(findings, workerResult.summary || "Worker execution failed.");
       }
       if (!workerResult.checksPassed) {
-        findings.push(
+        findings = appendUniqueReason(
+          findings,
           `Workspace checks failed: ${workerResult.checkOutput || "test/check command failed"}`,
         );
       }
       if (workerResult.hasMergeConflicts) {
-        findings.push(
+        findings = appendUniqueReason(
+          findings,
           workerResult.conflictFiles.length > 0
             ? `Unresolved merge conflicts in: ${workerResult.conflictFiles.join(", ")}`
             : "Unresolved merge conflicts detected on PR branch.",
@@ -1152,14 +1226,15 @@ export class ExecutionPipeline {
         (!task.guidelinesChecked || !task.attributionVerified)
       );
       if (!policyCompliant) {
-        findings.push(
+        findings = appendUniqueReason(
+          findings,
           "CONTRIBUTION_ATTRIBUTION_REQUIRED: Contributor guidelines and attribution must be verified.",
         );
       }
 
-      let cliPassed = true;
+      let cliPassed = workerResult.success;
       let cliSummary = "";
-      if (auditorBot) {
+      if (auditorBot && workerResult.success) {
         const prompt = [
           `Audit worker execution for task "${task.title}" (${task.actionType}, riskTier=${task.riskTier}).`,
           `Worker success: ${workerResult.success}`,
@@ -1181,7 +1256,8 @@ export class ExecutionPipeline {
           });
           if (cliRes.exitCode !== 0) {
             cliPassed = false;
-            findings.push(
+            findings = appendUniqueReason(
+              findings,
               cliRes.errorMessage ?? `Auditor CLI exited with code ${cliRes.exitCode}.`,
             );
           } else if (cliRes.parsedJson?.passed === true) {
@@ -1199,19 +1275,23 @@ export class ExecutionPipeline {
             if (Array.isArray(rawFindings)) {
               for (const f of rawFindings) {
                 if (typeof f === "string" && f.trim()) {
-                  findings.push(f.trim());
+                  findings = appendUniqueReason(findings, f);
                 }
               }
             }
             if (findings.length === 0) {
-              findings.push(
+              findings = appendUniqueReason(
+                findings,
                 cliSummary || "Auditor did not return explicit verification (passed: true).",
               );
             }
           }
         } catch (error) {
           cliPassed = false;
-          findings.push(error instanceof Error ? error.message : String(error));
+          findings = appendUniqueReason(
+            findings,
+            error instanceof Error ? error.message : String(error),
+          );
         }
       }
 
